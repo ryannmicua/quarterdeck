@@ -146,18 +146,11 @@ marks. Enclose an address in angle brackets, as in
 ## Message formatting
 
 Message text is stored as written. On the served item page, messages in
-question threads and standalone conversations show a few marks as formatting:
-
-- A blank line starts a new paragraph.
-- A line starting with `- ` or `* ` is a bullet, and a line starting with a
-  number and a period, such as `2. `, is a numbered item. An indented line
-  continues the item above it.
-- A numbered list keeps the number written on its first item. It continues
-  across blank lines while the numbers follow on, and a number that does not
-  follow on starts a new list.
-- `**words**` on one line shows in bold.
-
-Everything else, including other Markdown, shows as plain text.
+question threads and standalone conversations render supported Markdown marks
+for paragraphs, lists, bold, italic, inline and block code, and web links. Other
+input is escaped and shown as text. See the
+[message formatting guide](../how-to/format-and-attach.md#format-text) for the
+owner-facing toolbar and examples.
 
 ## Question images
 
@@ -317,7 +310,7 @@ text, up to 20,000 characters) and `at` (UTC).
 
 | `author` | Other fields |
 | --- | --- |
-| `you` | An ask or conversation message with a browser-generated ID. `delivery` (`pending` or `sent`), a stable `request_id` string for inbox retries, and `home`, a hexadecimal `sha256` digest of the resolved path of the configured Firstmate home. |
+| `you` | An ask or conversation message with a browser-generated ID. `delivery` (`pending` or `sent`), a stable `request_id` string for inbox retries, and `home`, a hexadecimal `sha256` digest of the resolved path of the configured Firstmate home. It may also have an `attachments` array; see [attachments](#attachments). |
 | `firstmate` | `read` (true once the page acknowledges the message) and optional `links` (the same `text` and `url` objects as question links) and `images` (`file` and `alt`). A reply also has `ask`, the ID of an earlier message from `you` in the same thread. Standalone conversation updates omit `ask`. An opening update may carry `home` in the same digest format as a message from `you`. A reply to a question item as a whole may include `clarify`, which maps question numbers to `text` and `option_changed` (true or false). |
 
 Clarification keys are one-based question numbers as strings. The clarification
