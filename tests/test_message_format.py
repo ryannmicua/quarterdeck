@@ -1,5 +1,6 @@
 import sys
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -60,6 +61,48 @@ class MessageFormatTests(unittest.TestCase):
         out = render("1. a\n2. b\n\n1. x\n2. y")
         self.assertEqual(out, '<div class="record rich"><ol><li>a</li><li>b</li></ol><ol><li>x</li><li>y</li></ol></div>')
         self.assertEqual(render("1. a\n\n1. b"), '<div class="record rich"><ol><li>a</li></ol><ol><li>b</li></ol></div>')
+
+
+class SemanticHTML(HTMLParser):
+    def __init__(self, value):
+        super().__init__(convert_charrefs=True)
+        self.tags = []
+        self.links = []
+        self.text = []
+        self.feed(value)
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
+        if tag == "a":
+            self.links.append(dict(attrs).get("href", ""))
+
+    def handle_data(self, data):
+        self.text.append(data)
+
+
+class MarkdownTests(unittest.TestCase):
+    def test_documented_bold_markdown_renders_as_bold_text(self) -> None:
+        rendered = SemanticHTML(render("**Fix this**"))
+        self.assertIn("strong", rendered.tags)
+        self.assertIn("Fix this", "".join(rendered.text))
+        self.assertNotIn("**Fix this**", "".join(rendered.text))
+
+    def test_unsafe_html_is_visible_text_and_never_an_active_element(self) -> None:
+        rendered = SemanticHTML(render("<script>alert(1)</script>"))
+        self.assertNotIn("script", rendered.tags)
+        self.assertIn("<script>alert(1)</script>", "".join(rendered.text))
+
+    def test_only_web_addresses_become_links(self) -> None:
+        safe = SemanticHTML(render("[guide](https://example.com/guide)"))
+        unsafe = SemanticHTML(render("[run](javascript:alert(1))"))
+        self.assertEqual(safe.links, ["https://example.com/guide"])
+        self.assertEqual(unsafe.links, [])
+
+    def test_code_fences_keep_markdown_as_code(self) -> None:
+        rendered = SemanticHTML(render("```\n**not bold**\n```"))
+        self.assertIn("pre", rendered.tags)
+        self.assertIn("code", rendered.tags)
+        self.assertIn("**not bold**", "".join(rendered.text))
 
 
 if __name__ == "__main__":

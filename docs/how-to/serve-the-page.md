@@ -79,7 +79,7 @@ the browser-facing `Host` and the `/qd/` prefix.
 The default bind is `127.0.0.1`. A loopback listener refuses requests whose
 `Host` is outside loopback. Quarterdeck has no login. Anyone who can reach the
 service can read saved items, their images, answers, conversations, reply
-images, and unread Catch-up notices including their titles, summaries, links
+images, files attached to messages, and unread Catch-up notices including their titles, summaries, links
 and projects. They can also send answers, pin, resolve and archive conversations, keep items for later,
 create and rename projects and topics, move conversations, references and question sets between them, acknowledge Firstmate
 messages, and mark Catch-up notices read as the owner.
@@ -87,7 +87,8 @@ When `firstmate_home` is set, anyone who can reach the service can view the
 home's worker and second mate roster and run a check from the Workers page
 or `GET /workers.json`. They can also send asks to that home's inbox and, with the
 [conversation prerequisites](talk-to-firstmate.md) met, start conversations
-from the Desk, create and start tasks, and send messages.
+from the Desk, create and start tasks, and send messages, including
+[attached files](format-and-attach.md) of up to 10 MB each, which Quarterdeck keeps in its state folder.
 Quarterdeck prints a warning when you bind a non-loopback address. Keep the
 listener and proxy on the trusted network, or protect both with an owner access
 gate. Browser submissions require an `Origin` that matches the public host and

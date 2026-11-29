@@ -63,7 +63,7 @@ today. To correct a resource or question item's title, description or resource
 links, use [`edit`](../how-to/save-items.md#edit-a-saved-item), which keeps the ID. To change a
 list's entries or a question, remove the item and save a new one with `add`; removing
 deletes its answers and messages. A conversation cannot be recreated with `add`, so
-removing one deletes its messages and images for good.
+removing one deletes its messages, images and attached files for good.
 To change its classification, use [`classify`](../how-to/classify-items.md#change-it-later).
 
 ## Network

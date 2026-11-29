@@ -1091,7 +1091,7 @@ def validate_conversation(item):
                 raise ValueError("invalid message")
             you = author == "you"
             required = {"id", "author", "text", "at"} | ({"delivery", "request_id", "home"} if you else {"read"})
-            optional = set() if you else {"ask", "links", "images", "clarify"}
+            optional = {"attachments"} if you else {"ask", "links", "images", "clarify"}
             if not you and item["kind"] == "conversation":
                 optional.add(FOR_REVIEW)
             if not you and index == 0 and item["kind"] == "conversation":
@@ -1110,6 +1110,8 @@ def validate_conversation(item):
                                       or not re.fullmatch(r"[0-9a-f]{64}", message["home"])):
                 raise ValueError("invalid message home")
             if you:
+                if "attachments" in message:
+                    check_attachments(message["attachments"])
                 if (message["delivery"] not in ("pending", "sent")
                         or not isinstance(message["request_id"], str)
                         or not re.fullmatch(r"quarterdeck-[0-9a-f]{32}", message["request_id"])):
@@ -1527,19 +1529,27 @@ def ask_result(item, part, message, *, include_thread):
     return result
 
 
-def new_ask(message_id, text, binding):
+def new_ask(message_id, text, binding, attachments=None):
     return {"id": message_id, "author": "you", "text": text, "at": now_text(), "delivery": "pending",
-            "request_id": "quarterdeck-" + uuid.uuid4().hex, "home": binding}
+            "request_id": "quarterdeck-" + uuid.uuid4().hex, "home": binding,
+            **({"attachments": attachments} if attachments else {})}
 
 
-def ask_note(item, target, message):
-    """The inbox note: a card ask names its question; a conversation message names the item and its topic."""
+def ask_note(item, target, message, store=None):
+    """The inbox note: a card ask names its question; a conversation message names the item and its topic.
+    The body is the owner's Markdown as typed. A message with files ends with an "Attachments" list, one absolute
+    path per line, after the body, so a reader that stops at the body still gets the same text as before."""
     if item["kind"] == "conversation":
         text = message["text"]
         if is_task(item) and text == TASK_STARTED:  # the fixed message carries what Firstmate is to do
             text += "\n\nDescription:\n" + item["task"]["description"]
-        return f"CONVERSATION {item['id']} {message['id']} Topic: {item['title']}\n{text}"
-    return f"ASK {target} {message['id']} {message['text']}"
+        note = f"CONVERSATION {item['id']} {message['id']} Topic: {item['title']}\n{text}"
+    else:
+        note = f"ASK {target} {message['id']} {message['text']}"
+    if message.get("attachments"):
+        lines = attachment_lines(item, message, store or store_path())
+        note += f"\n\nAttachments ({len(lines)}):\n" + "\n".join("- " + line for line in lines)
+    return note
 
 
 def conversation_home_matches(item, binding):
@@ -1563,8 +1573,11 @@ def ask_message(store, home, binding, payload, *, home_available=True, include_t
     changed_home = "Firstmate home changed. This ask belongs to the original home."
     create_fields = {"part", "id", "text", "home"}
     retry = payload.get("action") == "retry"
+    with_files = "attachments" in fields
+    create_fields |= {"attachments"} if with_files else set()
     if fields == create_fields or (retry and fields == create_fields | {"action"}):
         text = clean_text(payload["text"], "Ask", TEXT_LIMIT, multiline=True)
+        wanted = attachment_ids(payload["attachments"]) if with_files else []
         with locked_store(store):
             data = read_store(store)
             item = find_answer_item(data, item_id)
@@ -1576,7 +1589,8 @@ def ask_message(store, home, binding, payload, *, home_available=True, include_t
                 message = next((m for m in messages if m["id"] == message_id), None)
                 if message is None:
                     continue
-                if number != key or message["author"] != "you" or message["text"] != text:
+                if (number != key or message["author"] != "you" or message["text"] != text
+                        or [entry["id"] for entry in message.get("attachments", [])] != wanted):
                     raise AnswerConflict("Ask ID already in use. Reload the question.")
                 if home_changed or (message["delivery"] == "pending" and message["home"] != binding):
                     raise SavedAskConflict(changed_home)
@@ -1588,11 +1602,20 @@ def ask_message(store, home, binding, payload, *, home_available=True, include_t
                     raise AnswerConflict(changed_home)
                 if not conversation_editable(item, part):
                     raise AnswerConflict("Question closed. Reopen it before asking.")
+                try:
+                    entries = claim_attachments(store, item_id, wanted) if wanted else None
+                except ValueError as exc:
+                    raise AnswerConflict(str(exc)) from exc
                 thread = item.setdefault("conversation", {}).setdefault(key, [])
-                thread.append(new_ask(message_id, text, binding))
+                thread.append(new_ask(message_id, text, binding, entries))
                 if item["kind"] == "conversation":
                     item.pop("later", None)
-                write_store(store, data)
+                try:
+                    write_store(store, data)
+                except Exception:
+                    restore_claimed_attachments(store, item_id, entries or [])
+                    raise
+                finish_attachment_claim(store, entries or [])
     elif not retry or fields != {"part", "id", "action"}:
         raise ValueError("Invalid ask fields.")
     # The ask is saved before the external call, and delivery runs under the lock so a retry reuses the same note ID.
@@ -1611,7 +1634,7 @@ def ask_message(store, home, binding, payload, *, home_available=True, include_t
                 raise SavedAskConflict(changed_home)
             if not conversation_editable(item, part):
                 raise SavedAskConflict("Question closed. Reopen it before sending the ask.")
-            if deliver_note(home, message["request_id"], ask_note(item, target, message)):
+            if deliver_note(home, message["request_id"], ask_note(item, target, message, store)):
                 message["delivery"] = "sent"
         return ask_result(item, part, message, include_thread=include_thread)
 
@@ -1630,19 +1653,21 @@ def append_conversation(data, title, message, placement=None, task=None):
 def start_conversation(store, home, binding, payload):
     """Save a new conversation item holding its first message, then deliver that message like any ask."""
     required = {"id", "title", "text", "home"}
-    if not isinstance(payload, dict) or not required <= set(payload) <= required | {"project", "topic"}:
+    if not isinstance(payload, dict) or not required <= set(payload) <= required | {"project", "topic", "attachments"}:
         raise ValueError("Invalid conversation fields.")
     message_id = payload["id"]
     if not isinstance(message_id, str) or not re.fullmatch(r"[0-9a-f]{32}", message_id):
         raise ValueError("Invalid message ID.")
     title = clean_text(payload["title"], "Conversation title", TITLE_LIMIT)
     text = clean_text(payload["text"], "Message", TEXT_LIMIT, multiline=True)
+    wanted = attachment_ids(payload["attachments"]) if "attachments" in payload else []
     with locked_store(store):
         data = read_store(store)
         for item in data["items"]:
             first = (item.get("conversation", {}).get("item") or [None])[0] if item["kind"] == "conversation" else None
             if first and first["author"] == "you" and first["id"] == message_id:
-                if (item["title"], first["text"]) != (title, text):
+                if ((item["title"], first["text"], [entry["id"] for entry in first.get("attachments", [])])
+                        != (title, text, wanted)):
                     raise AnswerConflict("Message ID already in use. Reload the Desk.")
                 if payload["home"] != binding or first["home"] != binding:
                     raise SavedAskConflict("Firstmate home changed. This message belongs to the original home.")
@@ -1652,8 +1677,18 @@ def start_conversation(store, home, binding, payload):
             if payload["home"] != binding:
                 raise AnswerConflict("Firstmate home changed. This message belongs to the original home.")
             placement = new_placement(data.get("projects", []), payload.get("project"), payload.get("topic"))
-            item_id = append_conversation(data, title, new_ask(message_id, text, binding), placement)
-            write_store(store, data)
+            next_id = f"Q{data['next_id']}"
+            try:
+                entries = claim_attachments(store, next_id, wanted) if wanted else None
+            except ValueError as exc:
+                raise AnswerConflict(str(exc)) from exc
+            try:
+                item_id = append_conversation(data, title, new_ask(message_id, text, binding, entries), placement)
+                write_store(store, data)
+            except Exception:
+                restore_claimed_attachments(store, next_id, entries or [])
+                raise
+            finish_attachment_claim(store, entries or [])
     result = ask_message(store, home, binding, {"part": item_id, "id": message_id, "action": "retry"},
                          include_thread=False)
     with locked_store(store, read_only=True):
@@ -1698,12 +1733,15 @@ def create_task(store, home, binding, payload):
     """Save a new task, as a draft or started at once. A started task is a conversation whose first message is
     "Task started."; the note to Firstmate carries the Description. A task created from a conversation is related to it."""
     required = {"id", "title", "description", "action", "home"}
-    if not isinstance(payload, dict) or not required <= set(payload) <= required | {"source", "project", "topic"}:
+    if not isinstance(payload, dict) or not required <= set(payload) <= required | {"source", "project", "topic", "attachments"}:
         raise ValueError("Invalid task fields.")
     message_id = read_message_id(payload["id"])
     if payload["action"] not in ("start", "draft"):
         raise ValueError("Invalid task action.")
     start = payload["action"] == "start"
+    if "attachments" in payload and not start:
+        raise ValueError("Save a task draft without attachments; files are sent when the task starts.")
+    wanted = attachment_ids(payload["attachments"]) if "attachments" in payload else []
     title = clean_text(payload["title"], "Title", TITLE_LIMIT)
     description = clean_text(payload["description"], "Description", TEXT_LIMIT, multiline=True)
     source = payload.get("source")
@@ -1717,6 +1755,8 @@ def create_task(store, home, binding, payload):
             if (start and first and first["author"] == "you" and first["id"] == message_id
                     or not start and is_task(item) and item["task"].get("draft_id") == message_id):
                 if not is_task(item) or (item["title"], item["task"]["description"]) != (title, description):
+                    raise AnswerConflict("Message ID already in use. Reload the Desk.")
+                if start and [entry["id"] for entry in first.get("attachments", [])] != wanted:
                     raise AnswerConflict("Message ID already in use. Reload the Desk.")
                 if start and (payload["home"] != binding or first["home"] != binding):
                     raise SavedAskConflict("Firstmate home changed. This message belongs to the original home.")
@@ -1736,9 +1776,20 @@ def create_task(store, home, binding, payload):
                 placement = parent.get("placement")
             task = {"state": "started" if start else "draft", "description": description,
                     **({"source": source} if source else {}), **({} if start else {"draft_id": message_id})}
-            item_id = append_conversation(data, title, new_ask(message_id, TASK_STARTED, binding) if start else None,
-                                          dict(placement) if placement else None, task)
-            write_store(store, data)
+            next_id = f"Q{data['next_id']}"
+            try:
+                entries = claim_attachments(store, next_id, wanted) if wanted else None
+            except ValueError as exc:
+                raise AnswerConflict(str(exc)) from exc
+            try:
+                item_id = append_conversation(data, title,
+                                              new_ask(message_id, TASK_STARTED, binding, entries) if start else None,
+                                              dict(placement) if placement else None, task)
+                write_store(store, data)
+            except Exception:
+                restore_claimed_attachments(store, next_id, entries or [])
+                raise
+            finish_attachment_claim(store, entries or [])
     if not start:
         with locked_store(store, read_only=True):
             data = read_store(store)
@@ -1959,6 +2010,7 @@ def item_text(item: dict[str, object], data: dict[str, object]) -> str:
                 reference = f"In reply to message {numbers[message['ask']]}" if "ask" in message else "Update"
             lines.append(f"{message['at']}  {label}  {message['id']}  {reference}")
             lines.extend("  " + line for line in message["text"].splitlines())
+            lines.extend("  Attachment: " + line for line in attachment_lines(item, message, store_path()))
             lines.extend(f"  Link: {link['text']}: {link['url']}" for link in message.get("links", []))
             lines.extend(f"  Image: {image['alt']}: {image_url(item, image, REPLY_IMAGES)}"
                          for image in message.get("images", []))
@@ -2051,6 +2103,199 @@ def remove_images(store: Path, item: dict[str, object]) -> None:
             directory = image_directory(images_root(store, tree), str(item["id"]))
             for name in files:
                 (directory / name).unlink(missing_ok=True)
+    for file in item_attachments(item):
+        (image_directory(attachments_root(store), str(item["id"])) / file).unlink(missing_ok=True)
+
+
+# Attachments on the owner's messages. A file is uploaded first and waits in a staging folder under the state folder; sending
+# the message moves it into the item's own folder, and only then does a page link it. Every name on disk is generated.
+ATTACHMENTS = "attachments"
+ATTACHMENT_BYTES_LIMIT = 10_000_000
+ATTACHMENT_COUNT_LIMIT = 5
+ATTACHMENT_STAGED_LIMIT = 40  # files waiting for a message, so an idle page cannot fill the disk
+ATTACHMENT_STAGED_SECONDS = 24 * 3600
+ATTACHMENT_NAME_LIMIT = 120
+ATTACHMENT_ID_RE = re.compile(r"[0-9a-f]{32}")
+ATTACHMENT_FILE_TYPES = {
+    **IMAGE_TYPES,
+    "pdf": "application/pdf", "txt": "text/plain", "md": "text/markdown", "csv": "text/csv", "json": "application/json",
+    "log": "text/plain", "zip": "application/zip",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+ATTACHMENT_TEXT_EXTENSIONS = {"txt", "md", "csv", "json", "log"}
+ATTACHMENT_ZIP_EXTENSIONS = {"zip", "docx", "xlsx", "pptx"}
+ATTACHMENT_FILE_RE = re.compile(r"[0-9a-f]{32}[.](?:" + "|".join(map(re.escape, ATTACHMENT_FILE_TYPES)) + r")")
+ATTACHMENT_URL_RE = re.compile(rf"{ATTACHMENTS}/(q[1-9][0-9]*)/({ATTACHMENT_FILE_RE.pattern})")
+CHARSET = "UTF" + "-8"  # RFC 5987 extended header value
+ATTACHMENT_FIELDS = {"id", "file", "name", "type", "size"}
+
+
+class AttachmentRefused(ValueError):
+    """The upload cannot be accepted; the message says why and is shown to the owner."""
+
+
+def attachments_root(store: Path) -> Path:
+    return store.with_name(ATTACHMENTS)
+
+
+def attachment_name(raw: object) -> str:
+    """The name the owner will see: the last part of whatever the browser sent, without control characters."""
+    text = str(raw or "").replace("\\", "/").rsplit("/", 1)[-1]
+    text = "".join(c for c in text if unicodedata.category(c) not in {"Cc", "Cs", "Cf"}).strip()
+    return text[-ATTACHMENT_NAME_LIMIT:] if text else "file"
+
+
+def attachment_extension(name: str, data: bytes) -> str:
+    """The extension a file is stored under, decided from its content; a name alone never proves a type."""
+    try:
+        kind = image_kind(data)
+    except ValueError:
+        kind = None
+    if kind:
+        return kind
+    extension = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if extension == "pdf" and data.startswith(b"%PDF-"):
+        return extension
+    if extension in ATTACHMENT_ZIP_EXTENSIONS and data.startswith(b"PK\x03\x04"):
+        return extension
+    if extension in ATTACHMENT_TEXT_EXTENSIONS and b"\0" not in data:
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+        else:
+            return extension
+    raise AttachmentRefused("This kind of file is not accepted. Attach images, PDF, text, CSV, JSON, Office or ZIP files.")
+
+
+def staged_directory(store: Path) -> Path:
+    root = attachments_root(store)
+    for path in (root, root / "staged"):
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError(f"refusing to use an unrelated attachment path: {path}")
+    return root / "staged"
+
+
+def stage_attachment(store: Path, raw_name: object, data: bytes) -> dict[str, object]:
+    """Check one uploaded file and keep it, under a generated name, until a message claims it."""
+    if not data:
+        raise AttachmentRefused("The file is empty.")
+    if len(data) > ATTACHMENT_BYTES_LIMIT:
+        raise AttachmentRefused(f"The file is larger than {ATTACHMENT_BYTES_LIMIT // 1_000_000} MB.")
+    name = attachment_name(raw_name)
+    extension = attachment_extension(name, data)
+    directory = staged_directory(store)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(directory.parent, 0o700)
+    now = time.time()
+    waiting = sorted(directory.glob("*.json"))
+    for sidecar in waiting[:]:
+        if now - sidecar.stat().st_mtime > ATTACHMENT_STAGED_SECONDS:
+            discard_staged(directory, sidecar.stem)
+            waiting.remove(sidecar)
+    if len(waiting) >= ATTACHMENT_STAGED_LIMIT:
+        raise AttachmentRefused("Too many files are waiting to be sent. Send the message or try again later.")
+    identifier = uuid.uuid4().hex
+    entry = {"id": identifier, "file": f"{identifier}.{extension}", "name": name,
+             "type": ATTACHMENT_FILE_TYPES[extension], "size": len(data)}
+    write_private_bytes(directory / entry["file"], data)
+    write_private(directory / f"{identifier}.json", json.dumps(entry))
+    return entry
+
+
+def discard_staged(directory: Path, identifier: str) -> None:
+    for path in directory.glob(f"{identifier}.*"):
+        path.unlink(missing_ok=True)
+
+
+def check_attachments(raw: object) -> list[dict[str, object]]:
+    """The attachment list a stored message may hold."""
+    if (not isinstance(raw, list) or not raw or len(raw) > ATTACHMENT_COUNT_LIMIT
+            or any(not isinstance(entry, dict) or entry.keys() != ATTACHMENT_FIELDS for entry in raw)):
+        raise ValueError("invalid attachments")
+    for entry in raw:
+        extension = str(entry["file"]).rsplit(".", 1)[-1]
+        if (not isinstance(entry["id"], str) or not ATTACHMENT_ID_RE.fullmatch(entry["id"])
+                or not isinstance(entry["file"], str) or entry["file"] != f"{entry['id']}.{extension}"
+                or not ATTACHMENT_FILE_RE.fullmatch(entry["file"])
+                or entry["type"] != ATTACHMENT_FILE_TYPES[extension]
+                or not isinstance(entry["name"], str) or attachment_name(entry["name"]) != entry["name"]
+                or type(entry["size"]) is not int or not 0 < entry["size"] <= ATTACHMENT_BYTES_LIMIT):
+            raise ValueError("invalid attachments")
+    if len({entry["id"] for entry in raw}) != len(raw):
+        raise ValueError("invalid attachments")
+    return raw
+
+
+def attachment_ids(raw: object) -> list[str]:
+    """The attachment IDs a request names."""
+    if (not isinstance(raw, list) or not raw or len(raw) > ATTACHMENT_COUNT_LIMIT or len(set(map(str, raw))) != len(raw)
+            or any(not isinstance(value, str) or not ATTACHMENT_ID_RE.fullmatch(value) for value in raw)):
+        raise ValueError(f"Attach between 1 and {ATTACHMENT_COUNT_LIMIT} files.")
+    return list(raw)
+
+
+def item_attachments(item: dict[str, object]) -> dict[str, dict[str, object]]:
+    """Every attachment the item's messages list, by file name."""
+    return {entry["file"]: entry for messages in item.get("conversation", {}).values()  # type: ignore[attr-defined]
+            for message in messages for entry in message.get("attachments", [])}
+
+
+def claim_attachments(store: Path, item_id: str, identifiers: list[str]) -> list[dict[str, object]]:
+    """Move the staged files a message names into the item's folder and describe them."""
+    staging = staged_directory(store)
+    entries = []
+    for identifier in identifiers:
+        try:
+            entry = json.loads((staging / f"{identifier}.json").read_text(encoding="utf-8"))
+            check_attachments([entry])
+            source = staging / entry["file"]
+            if source.is_symlink() or not source.is_file() or source.stat().st_size != entry["size"]:
+                raise ValueError("missing")
+        except (OSError, ValueError) as exc:
+            raise ValueError("An attached file is no longer available. Attach it again.") from exc
+        entries.append(entry)
+    directory = image_directory(attachments_root(store), item_id)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    moved = []
+    try:
+        for entry in entries:
+            os.replace(staging / entry["file"], directory / entry["file"])
+            moved.append(entry)
+    except OSError:
+        for entry in reversed(moved):
+            os.replace(directory / entry["file"], staging / entry["file"])
+        raise ValueError("An attached file is no longer available. Attach it again.")
+    return entries
+
+
+def restore_claimed_attachments(store: Path, item_id: str, entries: list[dict[str, object]]) -> None:
+    staging = staged_directory(store)
+    directory = image_directory(attachments_root(store), item_id)
+    for entry in entries:
+        os.replace(directory / entry["file"], staging / entry["file"])
+
+
+def finish_attachment_claim(store: Path, entries: list[dict[str, object]]) -> None:
+    staging = staged_directory(store)
+    for entry in entries:
+        (staging / f"{entry['id']}.json").unlink(missing_ok=True)
+
+
+def stored_attachment(store: Path, item_id: str, file: str) -> Path:
+    path = image_directory(attachments_root(store), item_id) / file
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"the attachment {file} of {item_id} is missing from the store")
+    return path
+
+
+def attachment_lines(item: dict[str, object], message: dict[str, object], store: Path) -> list[str]:
+    """One line per attachment with the absolute file path, so Firstmate can open the file with its own tools."""
+    directory = image_directory(attachments_root(store.resolve()), str(item["id"]))
+    return [f"{directory / entry['file']} (name: {json.dumps(entry['name'], ensure_ascii=False)}, "
+            f"type: {entry['type']}, {entry['size']} bytes)" for entry in message.get("attachments", [])]
 
 
 def add_item(args: argparse.Namespace) -> int:
@@ -3163,6 +3408,25 @@ textarea { display:block; width:100%; resize:vertical; background:var(--ground);
 .msg .rich ul { list-style:disc; }
 .msg .rich li { margin:0 0 .4rem; padding-left:.2rem; }
 .msg .rich > :last-child { margin-bottom:0; }
+.rich-bar { display:flex; flex-wrap:wrap; gap:.3rem; margin:0 0 .3rem; }
+.rich-tool { height:var(--tap); min-width:var(--tap); box-sizing:border-box; padding:.3rem .6rem; font:600 var(--text-sm)/1.2 var(--sans); }
+.rich-live { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+textarea.dragging { outline:2px dashed var(--focus); outline-offset:2px; }
+.chips { list-style:none; margin:.4rem 0 0; padding:0; display:flex; flex-wrap:wrap; gap:.4rem; }
+.chip { display:flex; flex-wrap:wrap; align-items:center; gap:.2rem .6rem; max-width:100%; padding:.3rem .5rem; border:1px solid var(--rule);
+  border-radius:6px; background:var(--ground); font:var(--text-sm)/1.3 var(--sans); }
+.chip img { width:2.5rem; height:2.5rem; object-fit:cover; border-radius:4px; }
+.chip-name { overflow-wrap:anywhere; font-weight:600; }
+.chip-size, .chip-status { color:var(--soft); }
+.chip.failed { border-color:var(--signal); background:var(--signal-ground); }
+.chip.failed .chip-status { color:var(--signal); font-weight:600; }
+.chip progress { width:6rem; }
+.chip button { min-height:var(--tap); }
+.attachments .file { padding:.4rem 0; overflow-wrap:anywhere; }
+.msg .rich pre, .msg .rich code { font-family:var(--mono); font-size:var(--text-code); }
+.msg .rich code, .msg .record code { background:var(--faint); padding:0 .25em; border-radius:3px; }
+.msg .rich pre { margin:0 0 .9rem; padding:.6rem .8rem; background:var(--faint); border-radius:6px; overflow-x:auto; white-space:pre; }
+.msg .rich pre code { background:none; padding:0; }
 .msg .ref-links, .msg .shots { margin-top:.5rem; }
 .msg .actions { margin-top:.5rem; }
 .desk { margin:0 0 1rem; overflow-x:auto; font-family:var(--sans); }
@@ -3936,25 +4200,59 @@ def linked_text(value: object) -> str:
 
 
 MESSAGE_MARKER = re.compile(r"^ {0,3}(?:([-*])|(\d{1,3})\.)[ \t]+(\S.*)$")
-MESSAGE_BOLD = re.compile(r"\*\*(?=\S)([^\n]*?\S)\*\*")
+MESSAGE_FENCE = re.compile(r"^ {0,3}(`{3,})[^`]*$")
+# One pass over a run of text finds the first Markdown mark: `code`, [label](address), **bold**, *italic* or _italic_.
+# Anything else, including every "<", is escaped, so no stored text becomes markup.
+MESSAGE_MARK = re.compile(
+    r"`(?P<code>[^`\n]+)`"
+    r"|\[(?P<label>[^\]\n]+)\]\((?P<href>[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)"
+    r"|\*\*(?=\S)(?P<bold>[^\n]*?\S)\*\*"
+    r"|(?<![\w*])\*(?=[^\s*])(?P<star>[^*\n]*?[^\s*])\*(?![\w*])"
+    r"|(?<![\w_])_(?=[^\s_])(?P<under>[^_\n]*?[^\s_])_(?![\w_])")
 
 
-def message_inline(value: str) -> str:
-    """Escape one run of message text, bolding **lead words** and linking web addresses."""
+def message_inline(value: str, depth: int = 0) -> str:
+    """Escape one run of message text: Markdown marks become safe tags and web addresses become links."""
     parts, last = [], 0
-    for match in MESSAGE_BOLD.finditer(value):
+    for match in MESSAGE_MARK.finditer(value):
+        kind = "label" if match.group("label") is not None else match.lastgroup  # a link sets two groups; lastgroup is its address
+        if kind == "code":
+            tag = f"<code>{esc(match.group('code'))}</code>"
+        elif kind == "label":
+            try:
+                tag = f'<a href="{esc(clean_url(match.group("href")))}"{NEW_TAB}>{esc(match.group("label"))}</a>'
+            except ValueError:
+                continue  # not a web address: the brackets stay as typed
+        else:
+            inner = match.group(kind)
+            inner = message_inline(inner, depth + 1) if depth < 2 else linked_text(inner)
+            tag = f"<strong>{inner}</strong>" if kind == "bold" else f"<em>{inner}</em>"
         parts.append(linked_text(value[last:match.start()]))
-        parts.append(f"<strong>{linked_text(match.group(1))}</strong>")
+        parts.append(tag)
         last = match.end()
     return "".join(parts) + linked_text(value[last:])
 
 
 def message_blocks(text: str) -> list[tuple[str, int, list[str]]]:
-    """Split message text into paragraph, bullet and numbered blocks of raw lines, with each list's first number."""
+    """Split message text into paragraph, bullet, numbered and code blocks of raw lines, with each list's first number."""
     blocks: list[tuple[str, int, list[str]]] = []
     current: tuple[str, int, list[str]] | None = None
     gap = False
+    fence = ""
     for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if fence:
+            if line.strip() == fence or (line.strip().startswith(fence) and not line.strip().strip("`")):
+                fence = ""
+            else:
+                blocks[-1][2].append(line)
+            continue
+        opening = MESSAGE_FENCE.match(line)
+        if opening:
+            fence = opening.group(1)
+            current = ("pre", 1, [])
+            blocks.append(current)
+            gap = False
+            continue
         if not line.strip():
             gap = True
             continue
@@ -3966,7 +4264,7 @@ def message_blocks(text: str) -> list[tuple[str, int, list[str]]]:
                 current = (kind, number, [])
                 blocks.append(current)
             current[2].append(marker.group(3))
-        elif not gap and current is not None and current[0] != "p" and line[:1] in " \t":
+        elif not gap and current is not None and current[0] not in ("p", "pre") and line[:1] in " \t":
             current[2][-1] += "\n" + line.strip()
         else:
             if gap or current is None or current[0] != "p":
@@ -3978,7 +4276,7 @@ def message_blocks(text: str) -> list[tuple[str, int, list[str]]]:
 
 
 def message_text_html(value: object) -> str:
-    """Render stored message text as paragraphs, lists and bold lead words; everything else stays plain."""
+    """Render stored Markdown as paragraphs, lists, code and inline marks; everything else stays plain text."""
     blocks = message_blocks(str(value))
     if not blocks:
         return '<p class="record"></p>'
@@ -3988,6 +4286,8 @@ def message_text_html(value: object) -> str:
     for kind, start, lines in blocks:
         if kind == "p":
             parts.append(f"<p>{message_inline(chr(10).join(lines))}</p>")
+        elif kind == "pre":
+            parts.append(f'<pre tabindex="0"><code>{esc(chr(10).join(lines))}</code></pre>')
         else:
             items = "".join(f"<li>{message_inline(line)}</li>" for line in lines)
             opening = f'<ol start="{start}">' if kind == "ol" and start != 1 else f"<{kind}>"
@@ -4387,7 +4687,7 @@ def page_shell(title: str, site_title: str, body: str, *, served: bool, saved_na
         f"  {GENERATED_MARKER}\n  <title>{esc(title)}</title>\n  {links}<style>{PAGE_CSS}</style>\n{PANE_CLASS if served else ''}</head>\n<body>\n"
         f'<header class="bar"><a class="mark" href="{saved_href}">{esc(site_title)}</a>'
         f'<nav>{nav_links(saved_href, current, served)}{opener}</nav></header>\n'
-        f"<main>\n{body}\n</main>\n{library}<script>{PANE_SCRIPT if pane_links else ''}{ARRIVAL_SCRIPT if library or starting else ''}{TIME_SCRIPT}{VIEWPORT_SCRIPT if interactive or library else ''}{QUESTION_SCRIPT + THREAD_SCRIPT if conversations else ''}"
+        f"<main>\n{body}\n</main>\n{library}<script>{PANE_SCRIPT if pane_links else ''}{ARRIVAL_SCRIPT if library or starting else ''}{TIME_SCRIPT}{RICH_SCRIPT if interactive or library or talking or starting or placing else ''}{VIEWPORT_SCRIPT if interactive or library else ''}{QUESTION_SCRIPT + THREAD_SCRIPT if conversations else ''}"
         f"{CONVERSATION_TEXT_SCRIPT if library or talking or starting else ''}"
         f"{ANSWER_SCRIPT if interactive else ''}{CONVERSATION_SCRIPT if talking or placing else ''}{DESK_SCRIPT if starting else ''}{TASK_SCRIPT if talking or starting else ''}"
         f"{WORKER_SUMMARY_SCRIPT if workers or watching else ''}"
@@ -4428,7 +4728,7 @@ def review_actions(item, ask_binding, *, primary):
     changes = ('<button type="button" class="changes" aria-expanded="false">Changes needed</button>'
                if ask_binding else "")
     note = (f'<div class="review-note" hidden><label for="review-note-{item["id"]}">Note</label>'
-            f'<textarea id="review-note-{item["id"]}" maxlength="{TEXT_LIMIT}" rows="2"></textarea>'
+            f'<textarea id="review-note-{item["id"]}" maxlength="{TEXT_LIMIT}" rows="2" data-rich></textarea>'
             '<div class="actions"><button type="button" class="send-note" disabled>Send note</button>'
             '<button type="button" class="cancel-note">Cancel note</button></div></div>') if ask_binding else ""
     return (f'{link}<div class="task-review" data-id="{item["id"]}" data-home="{esc(ask_binding or "")}">'
@@ -4491,6 +4791,26 @@ def shots_html(item, record, *, tree="images"):
         f'<li>{image_link(item, image, tree=tree)}</li>' for image in record["images"]) + '</ul>'
 
 
+def attachments_html(item, message):
+    """The owner's attached files under the message: images show in place, any other file is a named download."""
+    entries = message.get("attachments")
+    if not entries:
+        return ""
+    rows = []
+    for entry in entries:
+        address = esc(f'{ATTACHMENTS}/{str(item["id"]).lower()}/{entry["file"]}')
+        if entry["type"] in IMAGE_TYPES.values():
+            rows.append(f'<li>{image_link(item, {"file": entry["file"], "alt": entry["name"]}, tree=ATTACHMENTS)}</li>')
+        else:
+            rows.append(f'<li class="file"><a href="{address}" download="{esc(entry["name"])}">{esc(entry["name"])}</a> '
+                        f'<span class="meta">{esc(entry["type"])}, {esc(size_text(entry["size"]))}</span></li>')
+    return f'<ul class="shots attachments" aria-label="Attachments">{"".join(rows)}</ul>'
+
+
+def size_text(size):
+    return f"{size} bytes" if size < 1000 else f"{size / 1000:.0f} KB" if size < 1_000_000 else f"{size / 1_000_000:.1f} MB"
+
+
 def choice_label(item, part, number, option, *, suggested):
     """Render a choice with its mockup inside the radio label and a separate full-size link."""
     label = option_label(option)
@@ -4541,10 +4861,11 @@ def message_html(item, message, *, editable, message_number=None, fold=False):
     unread = " data-unread" if unread_reply(message) else ""
     inner = (f'<p class="who"><strong>{AUTHOR_LABELS[message["author"]]}</strong> '
              f'<time datetime="{when}">{when}</time>{delivery}{reference}</p>{message_text_html(message["text"])}'
-             f'{links_html(message)}{shots_html(item, message, tree=REPLY_IMAGES)}{controls}')
+             f'{links_html(message)}{shots_html(item, message, tree=REPLY_IMAGES)}{attachments_html(item, message)}{controls}')
     if not fold:
         return f'<li class="msg {message["author"]}"{identity}{unread}>{inner}</li>'
-    snippet = esc(" ".join(str(message["text"]).split())[:FOLD_SNIPPET_LIMIT])
+    plain = re.sub(r"\[([^\]\n]*)\]\([^\s)]*\)", r"\1", str(message["text"]))  # a link shows as its words
+    snippet = esc(" ".join(re.sub(r"[`*]|(?<!\w)_|_(?!\w)", "", plain).split())[:FOLD_SNIPPET_LIMIT])
     return (f'<li class="msg {message["author"]} folded"{identity}>'
             f'<button type="button" class="fold" aria-expanded="false"><strong>{AUTHOR_LABELS[message["author"]]}</strong> '
             f'<span class="snip">{snippet}</span> <time datetime="{when}">{when}</time></button>'
@@ -4603,7 +4924,7 @@ def queue_panel(target, ask_binding):
             '<ul id="queue-list"></ul><p id="queue-empty">Your queue is empty.</p>'
             '<div class="actions"><button type="button" id="send-queue" class="primary" disabled>Send queued items</button></div></section>'
             f'<div class="queue-form"><label for="ask-{target}">Message about this set</label>'
-            f'<textarea id="ask-{target}" maxlength="{TEXT_LIMIT}" rows="2" aria-describedby="error-{target}"></textarea>'
+            f'<textarea id="ask-{target}" maxlength="{TEXT_LIMIT}" rows="2" aria-describedby="error-{target}" data-rich data-attach></textarea>'
             f'<p id="error-{target}" hidden></p><div class="actions">'
             '<button type="button" id="queue-add" disabled>Queue item</button></div></div></div>')
 
@@ -4719,7 +5040,7 @@ def conversation_page(item, ask_binding):
         composer = ""
     elif editable:
         composer = (f'<div class="composer"><label for="message-{target}">Your message</label>'
-                    f'<textarea id="message-{target}" maxlength="{TEXT_LIMIT}" rows="3" aria-describedby="error-{target}"></textarea>'
+                    f'<textarea id="message-{target}" maxlength="{TEXT_LIMIT}" rows="3" aria-describedby="error-{target}" data-rich data-attach></textarea>'
                     f'<p id="error-{target}" hidden></p><div class="actions"><button type="button" class="primary" id="send-message" '
                     f'data-home="{esc(ask_binding)}" disabled>Send message</button><output role="status" tabindex="0"></output></div></div>')
     elif ask_binding:
@@ -4807,7 +5128,7 @@ def question_form(item, served, *, ask_binding=None):
             pictured = any(isinstance(choice, dict) for choice in choices)
             controls = (links_html(question) + f'<div class="choices{" has-images" if pictured else ""}">' + ''.join(labels) + '</div>'
                         + f'<label for="answer-{part}">Your answer{" or question" if asking else ""}</label><textarea id="answer-{part}" '
-                        + f'maxlength="{TEXT_LIMIT}" rows="2" aria-describedby="error-{part}">{esc(answer)}</textarea>'
+                        + f'maxlength="{TEXT_LIMIT}" rows="2" aria-describedby="error-{part}" data-rich{" data-attach" if asking else ""}>{esc(answer)}</textarea>'
                         + f'<p id="error-{part}" hidden></p>')
             if asking:
                 controls += (f'<div class="actions ask-row"><button type="button" class="ask-button" data-home="{esc(ask_binding)}" '
@@ -5059,6 +5380,252 @@ async function postJson(path, body) {
 """ + body
 
 
+RICH_SCRIPT = r"""
+// Formatting and attachments for the message boxes. The box stays a plain textarea holding Markdown; this adds a toolbar
+// above it, keyboard shortcuts in it, and, where the box has data-attach, files that are uploaded before the message is sent.
+(() => {
+  const MAX_FILES = __COUNT__, MAX_BYTES = __BYTES__;
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+  const insert = (field, text) => {
+    field.focus();
+    if (!document.execCommand('insertText', false, text)) {
+      field.setRangeText(text, field.selectionStart, field.selectionEnd, 'end');
+      field.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+  };
+  const replaceRange = (field, start, end, text, selectFrom, selectTo) => {
+    field.focus();
+    field.setSelectionRange(start, end);
+    insert(field, text);
+    field.setSelectionRange(start + selectFrom, start + selectTo);
+  };
+  const wrap = (field, before, after, hint) => {
+    const {selectionStart: a, selectionEnd: b, value} = field;
+    const inner = value.slice(a, b) || hint;
+    replaceRange(field, a, b, before + inner + after, before.length, before.length + inner.length);
+  };
+  const lineBounds = field => {
+    const {value, selectionStart: a, selectionEnd: b} = field;
+    const start = value.lastIndexOf('\n', a - 1) + 1;
+    let end = value.indexOf('\n', b > a && value[b - 1] === '\n' ? b - 1 : b);
+    if (end < 0) end = value.length;
+    return [start, end];
+  };
+  const list = (field, numbered) => {
+    const [start, end] = lineBounds(field);
+    const lines = field.value.slice(start, end).split('\n');
+    const marker = numbered ? /^\d{1,3}\.\s+/ : /^[-*]\s+/;
+    const on = lines.every(line => marker.test(line));
+    const text = lines.map((line, index) => on ? line.replace(marker, '')
+      : (numbered ? (index + 1) + '. ' : '- ') + line.replace(/^([-*]|\d{1,3}\.)\s+/, '')).join('\n');
+    replaceRange(field, start, end, text, 0, text.length);
+  };
+  const link = field => {
+    const {selectionStart: a, selectionEnd: b, value} = field;
+    const chosen = value.slice(a, b);
+    if (/^https?:\/\/\S+$/.test(chosen)) {
+      replaceRange(field, a, b, '[link text](' + chosen + ')', 1, 10);
+      return;
+    }
+    const label = chosen || 'link text';
+    const text = '[' + label + '](https://)';
+    replaceRange(field, a, b, text, label.length + 3, text.length - 1);
+  };
+  const block = field => {
+    const {selectionStart: a, selectionEnd: b, value} = field;
+    const chosen = value.slice(a, b) || 'code';
+    const lead = a > 0 && value[a - 1] !== '\n' ? '\n' : '';
+    replaceRange(field, a, b, lead + '```\n' + chosen + '\n```\n', lead.length + 4, lead.length + 4 + chosen.length);
+  };
+  const TOOLS = [
+    {name: 'Bold', short: 'B', key: 'b', run: f => wrap(f, '**', '**', 'bold text')},
+    {name: 'Italic', short: 'I', key: 'i', run: f => wrap(f, '*', '*', 'italic text')},
+    {name: 'Bulleted list', short: '• List', run: f => list(f, false)},
+    {name: 'Numbered list', short: '1. List', run: f => list(f, true)},
+    {name: 'Link', short: 'Link', key: 'k', run: link},
+    {name: 'Inline code', short: 'Code', key: 'e', run: f => wrap(f, '`', '`', 'code')},
+    {name: 'Code block', short: 'Block', run: block},
+  ];
+  const element = (tag, attributes = {}, text = '') => {
+    const node = document.createElement(tag);
+    for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+    node.textContent = text;
+    return node;
+  };
+  const sizeText = size => size < 1000 ? size + ' bytes' : size < 1e6 ? Math.round(size / 1000) + ' KB' : (size / 1e6).toFixed(1) + ' MB';
+
+  function attachments(field, toolbar) {
+    const files = [];
+    const live = element('div', {class: 'rich-live', role: 'status'});
+    const chips = element('ul', {class: 'chips', 'aria-label': 'Attached files'});
+    const input = element('input', {type: 'file', multiple: '', hidden: '', tabindex: '-1', 'aria-hidden': 'true'});
+    const attach = element('button', {type: 'button', class: 'rich-tool', 'aria-label': 'Attach files', title: 'Attach files'}, 'Attach');
+    toolbar.append(attach);
+    field.after(chips, live, input);
+    const changed = () => field.dispatchEvent(new Event('rich-change', {bubbles: true}));
+    const say = text => { live.textContent = text; };
+    const draw = entry => {
+      entry.item.classList.toggle('failed', entry.state === 'error');
+      entry.status.textContent = entry.state === 'uploading' ? 'Uploading ' + entry.percent + '%'
+        : entry.state === 'ready' ? 'Ready' : entry.message;
+      entry.bar.hidden = entry.state !== 'uploading';
+      entry.bar.value = entry.percent;
+    };
+    const remove = entry => {
+      entry.xhr?.abort();
+      files.splice(files.indexOf(entry), 1);
+      if (entry.url) URL.revokeObjectURL(entry.url);
+      entry.item.remove();
+      say('Removed ' + entry.file.name);
+      changed();
+      field.focus();
+    };
+    const upload = entry => {
+      const xhr = new XMLHttpRequest();
+      entry.xhr = xhr;
+      xhr.open('POST', 'attachments');
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('X-Attachment-Name', encodeURIComponent(entry.file.name || 'file'));
+      xhr.upload.onprogress = event => {
+        if (event.lengthComputable) { entry.percent = Math.round(100 * event.loaded / event.total); draw(entry); }
+      };
+      const fail = message => {
+        entry.state = 'error';
+        entry.message = message;
+        draw(entry);
+        say(entry.file.name + ' was not attached. ' + message);
+        changed();
+      };
+      xhr.onload = () => {
+        if (xhr.status === 200) {
+          entry.id = JSON.parse(xhr.responseText).id;
+          entry.state = 'ready';
+          draw(entry);
+          say((entry.file.name || 'file') + ' is attached.');
+          changed();
+        } else {
+          fail([400, 403].includes(xhr.status) ? xhr.responseText : 'Upload failed. Remove it and try again.');
+        }
+      };
+      xhr.onerror = () => fail(navigator.onLine ? 'Upload interrupted. Remove it and try again.' : 'Offline. Remove it and try again.');
+      xhr.send(entry.file);
+    };
+    const add = picked => {
+      for (const file of picked) {
+        const entry = {file, state: 'uploading', percent: 0, message: '', id: null};
+        const room = files.filter(other => other.state !== 'error').length < MAX_FILES;
+        if (!room) {
+          entry.state = 'error';
+          entry.message = 'At most ' + MAX_FILES + ' files per message.';
+        } else if (file.size > MAX_BYTES) {
+          entry.state = 'error';
+          entry.message = 'Larger than ' + MAX_BYTES / 1e6 + ' MB.';
+        } else if (!file.size) {
+          entry.state = 'error';
+          entry.message = 'The file is empty.';
+        }
+        const item = element('li', {class: 'chip'});
+        if (/^image\/(png|jpeg|webp)$/.test(file.type)) {
+          entry.url = URL.createObjectURL(file);
+          item.append(element('img', {src: entry.url, alt: ''}));
+        }
+        const status = element('span', {class: 'chip-status'});
+        const bar = element('progress', {max: '100', value: '0', 'aria-label': 'Upload of ' + (file.name || 'file')});
+        const drop = element('button', {type: 'button', 'aria-label': 'Remove ' + (file.name || 'file')}, 'Remove');
+        item.append(element('span', {class: 'chip-name'}, file.name || 'file'),
+          element('span', {class: 'chip-size'}, sizeText(file.size)), status, bar, drop);
+        Object.assign(entry, {item, bar, status});
+        drop.addEventListener('click', () => remove(entry));
+        chips.append(item);
+        files.push(entry);
+        draw(entry);
+        if (entry.state === 'uploading') upload(entry);
+        else say((file.name || 'file') + ' was not attached. ' + entry.message);
+      }
+      changed();
+    };
+    attach.addEventListener('click', () => input.click());
+    input.addEventListener('change', () => { add([...input.files]); input.value = ''; field.focus(); });
+    field.addEventListener('paste', event => {
+      const pasted = [...(event.clipboardData?.files ?? [])];
+      if (!pasted.length || [...event.clipboardData.types].includes('text/plain')) return;
+      event.preventDefault();
+      add(pasted);
+    });
+    const over = event => {
+      if (![...(event.dataTransfer?.types ?? [])].includes('Files')) return;
+      if ([...(event.dataTransfer?.types ?? [])].includes('text/plain')) return;
+      event.preventDefault();
+      field.classList.add('dragging');
+    };
+    field.addEventListener('dragover', over);
+    field.addEventListener('dragenter', over);
+    field.addEventListener('dragleave', () => field.classList.remove('dragging'));
+    field.addEventListener('drop', event => {
+      field.classList.remove('dragging');
+      if (!event.dataTransfer?.files.length) return;
+      if ([...(event.dataTransfer.types ?? [])].includes('text/plain')) return;
+      event.preventDefault();
+      add([...event.dataTransfer.files]);
+    });
+    field.richBusy = () => files.some(entry => entry.state === 'uploading');
+    field.richIds = () => files.filter(entry => entry.state === 'ready').map(entry => entry.id);
+    field.richClear = () => {
+      for (const entry of files.splice(0)) { entry.xhr?.abort(); if (entry.url) URL.revokeObjectURL(entry.url); }
+      chips.replaceChildren();
+      changed();
+    };
+  }
+
+  function enhance(field) {
+    if (field.dataset.richReady) return;
+    field.dataset.richReady = '1';
+    const label = field.id && document.querySelector('label[for="' + field.id + '"]')?.textContent.trim();
+    const toolbar = element('div', {class: 'rich-bar', role: 'toolbar', 'aria-label': 'Formatting' + (label ? ' for ' + label : '')});
+    const buttons = TOOLS.map(tool => {
+      const shortcut = tool.key ? (mac ? '⌘' : 'Ctrl+') + tool.key.toUpperCase() : '';
+      const button = element('button', {type: 'button', class: 'rich-tool', 'aria-label': tool.name,
+        title: tool.name + (shortcut ? ' (' + shortcut + ')' : '')}, tool.short);
+      if (tool.key) button.setAttribute('aria-keyshortcuts', (mac ? 'Meta+' : 'Control+') + tool.key.toUpperCase());
+      button.addEventListener('click', () => tool.run(field));
+      toolbar.append(button);
+      return button;
+    });
+    if (field.hasAttribute('data-attach')) attachments(field, toolbar);
+    const stops = () => [...toolbar.querySelectorAll('button:not(:disabled)')];
+    const rove = target => toolbar.querySelectorAll('button').forEach(button => { button.tabIndex = button === target ? 0 : -1; });
+    rove(buttons[0]);
+    toolbar.addEventListener('focusin', event => { if (event.target.matches('button')) rove(event.target); });
+    toolbar.addEventListener('keydown', event => {
+      const all = stops();
+      const at = all.indexOf(document.activeElement);
+      if (at < 0) return;
+      const to = {ArrowRight: (at + 1) % all.length, ArrowLeft: (at - 1 + all.length) % all.length, Home: 0, End: all.length - 1}[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      all[to].focus();
+    });
+    field.addEventListener('keydown', event => {
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+      const tool = TOOLS.find(candidate => candidate.key === event.key.toLowerCase());
+      if (!tool) return;
+      event.preventDefault();
+      tool.run(field);
+    });
+    field.before(toolbar);
+  }
+  const scan = root => root.querySelectorAll?.('textarea[data-rich]').forEach(enhance);
+  scan(document);
+  new MutationObserver(records => {
+    for (const record of records) for (const node of record.addedNodes) {
+      if (node.nodeType !== 1) continue;
+      if (node.matches('textarea[data-rich]')) enhance(node); else scan(node);
+    }
+  }).observe(document.body, {childList: true, subtree: true});
+})();
+""".replace("__COUNT__", str(ATTACHMENT_COUNT_LIMIT)).replace("__BYTES__", str(ATTACHMENT_BYTES_LIMIT))
+
+
 CONVERSATION_SCRIPT = talk_script(r"""
 (() => {
   const section = document.querySelector('.conversation');
@@ -5072,7 +5639,7 @@ CONVERSATION_SCRIPT = talk_script(r"""
   const messages = section.querySelector('.thread-messages');
   const drafts = new Map();
   const refresh = () => {
-    button.disabled = !trimmed(field.value);
+    button.disabled = !trimmed(field.value) || Boolean(field.richBusy?.());
   };
   const show = message => {
     error.textContent = message || '';
@@ -5095,7 +5662,7 @@ CONVERSATION_SCRIPT = talk_script(r"""
         localizeTimes(messages);
         reconcileReplies(section);
         output.textContent = outcome.result.message;
-        if (body.text !== undefined) field.value = '';
+        if (body.text !== undefined) { field.value = ''; field.richClear?.(); }
       } else {
         output.textContent = '';
         show(outcome.message);
@@ -5107,13 +5674,16 @@ CONVERSATION_SCRIPT = talk_script(r"""
     refresh();
   };
   field.addEventListener('input', () => { show(''); refresh(); });
+  field.addEventListener('rich-change', refresh);
   button.addEventListener('click', () => {
     const text = trimmed(field.value);
     if (!text) return;
-    const retryId = drafts.get(text);
+    const files = field.richIds?.() ?? [];
+    const key = JSON.stringify([text, files]);
+    const retryId = drafts.get(key);
     const id = retryId ?? messageId();
-    drafts.set(text, id);
-    const body = {part:section.id, id, text, home:button.dataset.home};
+    drafts.set(key, id);
+    const body = {part:section.id, id, text, home:button.dataset.home, ...(files.length ? {attachments:files} : {})};
     send(retryId ? {...body, action:'retry'} : body);
   });
   section.addEventListener('click', event => {
@@ -5826,7 +6396,7 @@ DESK_SCRIPT = talk_script(r"""
   const button = form.querySelector('button[type="submit"]');
   const drafts = new Map();
   const refresh = () => {
-    button.disabled = !(normalizeTopic(topic.value) && trimmed(message.value));
+    button.disabled = !(normalizeTopic(topic.value) && trimmed(message.value)) || Boolean(message.richBusy?.());
   };
   opener.addEventListener('click', () => {
     const open = form.hidden;
@@ -5838,11 +6408,13 @@ DESK_SCRIPT = talk_script(r"""
     opener.focus();
   });
   form.addEventListener('input', refresh);
+  form.addEventListener('rich-change', refresh);
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const title = normalizeTopic(topic.value), text = trimmed(message.value);
     if (!title || !text) return;
-    const key = JSON.stringify([title, text]);
+    const files = message.richIds?.() ?? [];
+    const key = JSON.stringify([title, text, files]);
     const id = drafts.get(key) ?? messageId();
     drafts.set(key, id);
     const controls = form.querySelectorAll('button[type="submit"],input,textarea');
@@ -5851,13 +6423,14 @@ DESK_SCRIPT = talk_script(r"""
     startStatus.textContent = 'Starting conversation';
     let started = null;
     try {
-      const outcome = await postJson('conversations', {id, title, text, home:button.dataset.home, ...startPlacement()});
+      const outcome = await postJson('conversations', {id, title, text, home:button.dataset.home, ...startPlacement(), ...(files.length ? {attachments:files} : {})});
       if (outcome.ok || outcome.saved === false) drafts.delete(key);
       if (outcome.ok) {
         startStatus.textContent = outcome.result.message;
         started = outcome.result;
         topic.value = '';
         message.value = '';
+        message.richClear?.();
         setComposeOpen(false);
       } else {
         startStatus.classList.add('failed');
@@ -5897,7 +6470,9 @@ TASK_SCRIPT = r"""
     };
     const refresh = () => {
       const ready = Boolean(normalizeTopic(title.value) && trimmed(description.value));
-      buttons.forEach(button => { button.disabled = !ready; });
+      const files = description.richIds?.() ?? [];
+      const busy = Boolean(description.richBusy?.());
+      buttons.forEach(button => { button.disabled = !ready || busy || (button.dataset.action === 'draft' && files.length > 0); });
     };
     const setOpen = open => {
       form.hidden = !open;
@@ -5909,6 +6484,7 @@ TASK_SCRIPT = r"""
       if (open) title.focus();
     });
     form.addEventListener('input', () => { say(''); refresh(); });
+    description.addEventListener('rich-change', refresh);
     form.addEventListener('submit', event => event.preventDefault());
     form.addEventListener('keydown', event => {
       if (event.key !== 'Escape') return;
@@ -5918,7 +6494,8 @@ TASK_SCRIPT = r"""
     const save = async action => {
       const name = normalizeTopic(title.value), text = trimmed(description.value);
       if (!name || !text) return;
-      const key = JSON.stringify([action, name, text]);
+      const files = description.richIds?.() ?? [];
+      const key = JSON.stringify([action, name, text, files]);
       const id = ids.get(key) ?? messageId();
       ids.set(key, id);
       const controls = form.querySelectorAll('button,input,textarea');
@@ -5928,13 +6505,15 @@ TASK_SCRIPT = r"""
       let done = false;
       try {
         const body = {id, title: name, description: text, action, home: form.dataset.home, ...place,
-          ...(form.dataset.source ? {source: form.dataset.source} : {})};
+          ...(form.dataset.source ? {source: form.dataset.source} : {}),
+          ...(action === 'start' && files.length ? {attachments: files} : {})};
         const outcome = await postJson('tasks', body);
         if (outcome.ok || outcome.saved === false) ids.delete(key);
         if (outcome.ok) {
           done = true;
           title.value = '';
           description.value = '';
+          description.richClear?.();
           say('');
           setOpen(false);
           if (!saved(outcome.result, {created: true})) location.assign(outcome.result.href);
@@ -6103,6 +6682,8 @@ if (send) {
       const control = focused.getBoundingClientRect();
       if (control.top < coveredTop && control.bottom > bounds.top) {
         focused.scrollIntoView({block:'nearest', inline:'nearest'});
+        const overlap = focused.getBoundingClientRect().bottom - bounds.top;
+        if (overlap > 0) scrollBy(0, Math.ceil(overlap));  // a fractional layout can leave a sliver under the bar
       }
     }
   };
@@ -6116,6 +6697,7 @@ if (send) {
   let messageQueued = false;
   const queueList = document.querySelector('#queue-list');
   const queueField = document.querySelector('.queue-form textarea');
+  const queuedAskIds = new Map();
   const queueAdd = document.querySelector('#queue-add');
   const sendQueue = document.querySelector('#send-queue');
   const freshId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -6192,7 +6774,7 @@ if (send) {
     document.querySelector('#queue-empty').hidden = count > 0;
     sendQueue.disabled = !count;
     sendQueue.textContent = count ? 'Send queued items (' + count + ')' : 'Send queued items';
-    queueAdd.disabled = messageQueued || !answerText(queueField.value);
+    queueAdd.disabled = messageQueued || !answerText(queueField.value) || Boolean(queueField.richBusy?.());
   }
   function reviewed(section) {
     section.removeAttribute('data-review');
@@ -6221,7 +6803,7 @@ if (send) {
     for (const f of editors) {
       const section = f.closest('section');
       const ask = section.querySelector('.ask-button');
-      if (ask) ask.disabled = !askDraft(f);
+      if (ask) ask.disabled = !askDraft(f) || Boolean(f.richBusy?.());
       for (const retry of section.querySelectorAll('.pending-asks button')) {
         retry.disabled = Boolean(newDraft(f));
       }
@@ -6238,6 +6820,7 @@ if (send) {
       }
     }
   }
+  editors.forEach(field => field.addEventListener('rich-change', refresh));
   document.addEventListener('input', e => {
     const field = e.target;
     if (!field.matches('[data-conversation] textarea')) return;
@@ -6268,6 +6851,7 @@ if (send) {
     forget(field);
     refresh();
   });
+  queueField?.addEventListener('rich-change', refresh);
   queueAdd?.addEventListener('click', () => {
     if (!answerText(queueField.value)) return;
     messageQueued = true;
@@ -6277,17 +6861,26 @@ if (send) {
   sendQueue?.addEventListener('click', async () => {
     const answers = fields.filter(changed);
     const text = messageQueued ? answerText(queueField.value) : '';
+    const files = text ? queueField.richIds?.() ?? [] : [];
     const home = document.querySelector('#item-ask-editor').dataset.home;
     const totals = answers.length ? await submitAnswers(answers) : {sent: 0, pending: 0, failed: 0, unconfirmed: 0, skipped: 0};
     const details = totals.failed || totals.unconfirmed ? [totals.message] : [];
     if (text) {
-      messageQueued = false;
-      queueField.value = '';
-      rejections.delete(queueField);
-      const body = {part: whole.id, id: freshId(), text, home};
-      const result = await sendAsk(whole, body);
+      const key = JSON.stringify([text, files]);
+      const body = {part: whole.id, id: queuedAskIds.get(key) ?? freshId(), text, home,
+        ...(files.length ? {attachments: files} : {})};
+      queuedAskIds.set(key, body.id);
+      const result = await sendAsk(whole, body, text, queueField);
       totals[result.delivery] += 1;
-      if (result.delivery !== 'sent') details.push(result.message);
+      if (result.delivery === 'sent' || result.delivery === 'pending') {
+        queuedAskIds.delete(key);
+        messageQueued = false;
+        queueField.value = '';
+        queueField.richClear?.();
+        rejections.delete(queueField);
+      } else {
+        details.push(result.message);
+      }
     }
     if (!totals.pending && !totals.failed && !totals.unconfirmed && !totals.skipped) {
       output.textContent = 'Queued items sent.';
@@ -6340,12 +6933,18 @@ if (send) {
       const field = section.querySelector('textarea');
       if (askDraft(field)) {
         const draft = field.value;
-        const body = {part: section.id, id: freshId(), text: answerText(draft), home: askButton.dataset.home};
+        const fieldFiles = field.richIds?.() ?? [];
+        const body = {part: section.id, id: freshId(), text: answerText(draft), home: askButton.dataset.home,
+          ...(fieldFiles.length ? {attachments: fieldFiles} : {})};
         field.value = field.defaultValue;
         if (rejectedAsk(draftOrigins.get(field))) rejections.delete(field);
         if (draftOrigins.has(field)) draftOrigins.set(field, 'filled');
         forget(field);
-        sendAsk(section, body, draft);
+        sendAsk(section, body, draft).then(result => {
+          const currentFiles = field.richIds?.() ?? [];
+          if ((result.delivery === 'sent' || result.delivery === 'pending')
+              && JSON.stringify(currentFiles) === JSON.stringify(fieldFiles)) field.richClear?.();
+        });
       }
     }
     const threadButton = e.target.closest('[data-retry-ask]');
@@ -6406,21 +7005,21 @@ if (send) {
     box.open = false;
     if (focusInSection) box.querySelector('summary').focus();
   }
-  function sendAsk(section, body, displayText = body.text) {
+  function sendAsk(section, body, displayText = body.text, draftField = section.querySelector('textarea')) {
     const pending = document.createElement('ol');
     pending.className = 'exchange';
     pending.dataset.localAsk = body.id;
     pending.innerHTML = '<li class="msg you"><p class="who"><strong>You</strong> <span class="delivery">Pending</span></p>'
       + '<p class="record"></p><div class="actions"><button type="button">Send ask again</button></div></li>';
     pending.querySelector('.record').textContent = displayText;
-    pending.querySelector('button').addEventListener('click', () => askRequest(section, {...body, action: 'retry'}, pending));
+    pending.querySelector('button').addEventListener('click', () => askRequest(section, {...body, action: 'retry'}, pending, draftField));
     const thread = section.querySelector('.thread');
     thread.querySelector('.pending-asks').append(pending);
     thread.hidden = false;
     thread.open = true;
-    return askRequest(section, body, pending);
+    return askRequest(section, body, pending, draftField);
   }
-  async function askRequest(section, body, pending) {
+  async function askRequest(section, body, pending, draftField = section.querySelector('textarea')) {
     let failedDraft;
     let delivery = 'failed';
     discussionRequest?.abort();
@@ -6439,7 +7038,7 @@ if (send) {
         if (saved === true) delivery = 'pending';
         const blockedRetry = [403, 405, 415].includes(response.status) && body.action === 'retry';
         if (pending && saved === false && !blockedRetry) {
-          failedDraft = section.querySelector('textarea');
+          failedDraft = draftField;
           failedDraft.value = pending.querySelector('.record').textContent;
           forget(failedDraft);
           if (draftOrigins.has(failedDraft)) draftOrigins.set(failedDraft, {rejected: body.text});
@@ -6455,7 +7054,7 @@ if (send) {
         updateThread(section, result.thread);
         if (result.clarifications) updateClarifications(result.clarifications);
         output.textContent = result.message;
-        delivery = result.delivery;
+        delivery = result.delivery ?? (result.message.includes('saved') ? 'pending' : 'sent');
       }
     } catch (err) {
       delivery = 'unconfirmed';
@@ -6699,7 +7298,7 @@ def task_form(binding, source=None):
             '<div class="talk-field"><label for="task-title">Title</label>'
             f'<input id="task-title" maxlength="{TITLE_LIMIT}" autocomplete="off"></div>'
             '<div class="talk-field"><label for="task-description">Description</label>'
-            f'<textarea id="task-description" maxlength="{TEXT_LIMIT}" rows="3"></textarea></div>'
+            f'<textarea id="task-description" maxlength="{TEXT_LIMIT}" rows="3" data-rich data-attach></textarea></div>'
             '<div class="actions"><button type="button" class="primary" data-action="start" disabled>Start</button>'
             '<button type="button" data-action="draft" disabled>Save draft</button></div>'
             '<p class="meta task-status" role="status"></p></form>')
@@ -6717,7 +7316,7 @@ def talk_form(binding):
             '<div class="talk-field"><label for="talk-topic">Conversation title</label>'
             f'<input id="talk-topic" maxlength="{TITLE_LIMIT}" autocomplete="off"></div>'
             '<div class="talk-field"><label for="talk-message">Message</label>'
-            f'<textarea id="talk-message" maxlength="{TEXT_LIMIT}" rows="2"></textarea></div>'
+            f'<textarea id="talk-message" maxlength="{TEXT_LIMIT}" rows="2" data-rich data-attach></textarea></div>'
             '<div class="actions"><button type="submit" class="primary" disabled '
             f'data-home="{esc(binding)}">Start conversation</button>'
             '<button type="button" class="talk-back">Back to Conversations</button></div>'
@@ -7621,7 +8220,7 @@ def make_handler(site_title: str, base_path: str = "", store: Path | None = None
         server_version = "Quarterdeck"
 
         def send_text(self, status: int, body: str | bytes, content_type: str = "text/plain; charset=utf-8",
-                      cache: str = "no-store", *, framing: str = "") -> None:
+                      cache: str = "no-store", *, framing: str = "", disposition: str = "") -> None:
             data = body if isinstance(body, bytes) else body.encode("utf-8")
             packed = (len(data) >= GZIP_MIN_BYTES and accepts_gzip(self.headers.get("Accept-Encoding"))
                       and not content_type.startswith("image/"))
@@ -7636,6 +8235,9 @@ def make_handler(site_title: str, base_path: str = "", store: Path | None = None
             self.send_header("Cache-Control", cache)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            if disposition:  # a file the owner attached is never a page: it downloads, and anything it holds is sandboxed
+                self.send_header("Content-Disposition", disposition)
+                self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
             if framing:
                 self.send_header("Content-Security-Policy", f"frame-ancestors '{framing}'")
             self.end_headers()
@@ -7652,6 +8254,20 @@ def make_handler(site_title: str, base_path: str = "", store: Path | None = None
                 self.send_text(404, "Not found\n")
                 return
             self.send_text(200, content, IMAGE_TYPES[file.rsplit(".", 1)[1]])
+
+        def send_attachment(self, data: dict[str, object], item_id: str, file: str) -> None:
+            """Serve a file only when a message of that item lists it; images show in place, other files download."""
+            try:
+                entry = item_attachments(find_item(data, item_id))[file]
+                content = stored_attachment(store or store_path(), item_id, file).read_bytes()
+            except (KeyError, OSError, ValueError):
+                self.send_text(404, "Not found\n")
+                return
+            if entry["type"] in IMAGE_TYPES.values():
+                self.send_text(200, content, entry["type"])
+                return
+            name = quote(entry["name"], safe="")
+            self.send_text(200, content, entry["type"], disposition=f"attachment; filename*={CHARSET}''{name}")
 
         def do_GET(self) -> None:  # noqa: N802 - http.server naming
             if is_loopback(str(self.server.server_address[0])) and not request_host_is_loopback(self.headers.get("Host")):
@@ -7693,8 +8309,9 @@ def make_handler(site_title: str, base_path: str = "", store: Path | None = None
                 self.send_text(200, workers_page(site_title, ready=workers_home is not None), "text/html; charset=utf-8")
                 return
             picture = IMAGE_URL_RE.fullmatch(name)
+            attachment = ATTACHMENT_URL_RE.fullmatch(name)
             discussion = re.fullmatch(r"(q[1-9][0-9]*)[.]discussion[.]json", name)
-            if name not in ("index.html", "watch.html") and not picture and not discussion and not ITEM_PAGE_RE.fullmatch(name):
+            if name not in ("index.html", "watch.html") and not picture and not attachment and not discussion and not ITEM_PAGE_RE.fullmatch(name):
                 self.send_text(404, "Not found\n")
                 return
             try:
@@ -7708,6 +8325,9 @@ def make_handler(site_title: str, base_path: str = "", store: Path | None = None
                 return
             if picture:
                 self.send_image(data, *picture.groups())
+                return
+            if attachment:
+                self.send_attachment(data, *attachment.groups())
                 return
             if name == "index.html":
                 try:
@@ -7749,7 +8369,7 @@ def make_handler(site_title: str, base_path: str = "", store: Path | None = None
             subjects = {"/answers": "answer", "/asks": "ask", "/conversations": "conversation", "/replies/read": "reply acknowledgment",
                         "/pins": "pin", "/resolutions": "resolution", "/archives": "archive", "/laters": "later",
                         "/groups": "project", "/moves": "move", "/tasks": "task", "/reviews": "review",
-                        "/catch-ups/read": "catch-up read"}
+                        "/catch-ups/read": "catch-up read", "/attachments": "attachment"}
             if not self.path.startswith(base_path) or endpoint not in subjects:
                 self.send_text(405, "Use the question page.")
                 return
@@ -7771,6 +8391,9 @@ def make_handler(site_title: str, base_path: str = "", store: Path | None = None
                     return
             if endpoint in ("/tasks", "/reviews"):  # only starting a task or sending a note needs the home
                 ask_path, ask_binding = ask_destination(ask_home, require_directory=True)
+            if endpoint == "/attachments":
+                self.receive_attachment(ask_home)
+                return
             if self.headers.get_content_type() != "application/json":
                 self.send_text(415, f"Expected {subject} data in JSON.")
                 return
@@ -7838,6 +8461,29 @@ def make_handler(site_title: str, base_path: str = "", store: Path | None = None
                                else f"Check the question and {subject}.")
             else:
                 self.send_text(200, json.dumps(record), "application/json")
+
+        def receive_attachment(self, ask_home: Path | None) -> None:
+            """Keep one uploaded file, sent as the raw request body, until a message claims it."""
+            if ask_destination(ask_home, require_directory=True)[0] is None:
+                self.send_text(403, "Configure an available firstmate_home to attach files.")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or "Transfer-Encoding" in self.headers:
+                    raise AttachmentRefused("The file is empty.")
+                if length > ATTACHMENT_BYTES_LIMIT:
+                    raise AttachmentRefused(f"The file is larger than {ATTACHMENT_BYTES_LIMIT // 1_000_000} MB.")
+                data = self.rfile.read(length)
+                if len(data) != length:
+                    raise AttachmentRefused("The upload was cut short. Try again.")
+                entry = stage_attachment(store or store_path(), unquote(self.headers.get("X-Attachment-Name", "")), data)
+            except AttachmentRefused as exc:
+                self.send_text(400, str(exc))
+            except (OSError, ValueError):
+                self.send_text(500, "Could not save the attachment.")
+            else:
+                shown = {key: entry[key] for key in ("id", "name", "type", "size")}
+                self.send_text(200, json.dumps(shown), "application/json")
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - http.server signature
             sys.stderr.write("quarterdeck: %s - %s\n" % (self.address_string(), format % args))
@@ -8304,7 +8950,7 @@ def make_parser() -> argparse.ArgumentParser:
     render_parser.add_argument("--title", help="override the page title")
 
     serve_parser = command("serve", "serve the page over HTTP",
-                           "Anyone who can reach the service can read saved items, answers, conversations and reply images. "
+                           "Anyone who can reach the service can read saved items, answers, conversations, reply images and attached files. "
                            "They can read unread Catch-up notices, including their details and links. They can submit answers, pin, resolve and archive topics, keep items for later, acknowledge replies, and mark Catch-up notices read by ID "
                            "as the owner. With firstmate_home set, they can also "
                            "send asks, start conversations, create and start tasks, send messages and read or check that home's workers "

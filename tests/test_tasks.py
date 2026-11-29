@@ -214,6 +214,24 @@ class ReviewTaskTests(TaskCase):
         self.assertEqual((code, err), (0, ""), err)
         return out
 
+    def test_a_review_note_keeps_markdown_for_firstmate_and_renders_on_the_task_page(self) -> None:
+        home = self.inbox()
+        port = self.start("/qd", ask_home=home)
+        self.started(port)
+        self.ask_review()
+        page = self.fetch(port, "/qd/q1.html")[1]
+        binding = re.search(r'class="task-review"[^>]*data-home="([^"]+)"', page)[1]
+        note = "**Fix this** and `check it`."
+        status, _ = self.post(port, "/qd/reviews", {"part": "Q1", "decision": "changes", "id": uuid.uuid4().hex,
+                                                       "note": note, "home": binding})
+        self.assertEqual(status, 200)
+        message = self.task()["conversation"]["item"][-1]
+        self.assertEqual(message["text"], quarterdeck.TASK_CHANGES + "\n\n" + note)
+        inbox_note = self.notes(home)
+        self.assertIn(quarterdeck.TASK_CHANGES + "\n\n" + note, inbox_note)
+        rendered = self.fetch(port, "/qd/q1.html")[1]
+        self.assertIn("<strong>Fix this</strong> and <code>check it</code>.", rendered)
+
     def test_review_puts_the_task_in_for_review_and_its_page_offers_the_result_and_two_actions(self) -> None:
         home = self.inbox()
         port = self.start("/qd", ask_home=home)
@@ -445,7 +463,7 @@ button('scope-tasks').click();
 check(shown() === 'Q1,Q2', 'Clearing Tasks only did not show every conversation');
 button('task-open').click();
 check(!button('task-form').hidden && document.activeElement === button('task-title'), 'Create a task did not open the form at its title');
-const [start, draft] = button('task-form').querySelectorAll('button');
+const [start, draft] = button('task-form').querySelectorAll('button[data-action]');
 check(start.disabled && draft.disabled, 'The buttons were enabled before the fields were filled');
 fill('task-title', '  Write   the guide ');
 check(start.disabled, 'The buttons were enabled with no Description');

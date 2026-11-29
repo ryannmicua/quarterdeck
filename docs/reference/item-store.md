@@ -146,18 +146,11 @@ marks. Enclose an address in angle brackets, as in
 ## Message formatting
 
 Message text is stored as written. On the served item page, messages in
-question threads and standalone conversations show a few marks as formatting:
-
-- A blank line starts a new paragraph.
-- A line starting with `- ` or `* ` is a bullet, and a line starting with a
-  number and a period, such as `2. `, is a numbered item. An indented line
-  continues the item above it.
-- A numbered list keeps the number written on its first item. It continues
-  across blank lines while the numbers follow on, and a number that does not
-  follow on starts a new list.
-- `**words**` on one line shows in bold.
-
-Everything else, including other Markdown, shows as plain text.
+question threads and standalone conversations render supported Markdown marks
+for paragraphs, lists, bold, italic, inline and block code, and web links. Other
+input is escaped and shown as text. See the
+[message formatting guide](../how-to/format-and-attach.md#format-text) for the
+owner-facing toolbar and examples.
 
 ## Question images
 
@@ -209,6 +202,34 @@ in the removed item's record from their respective folders and leaves the
 item folders in place. `add` and `render` preserve saved image files.
 
 See the [supported umask](../how-to/save-items.md#known-limits).
+
+## Attachments
+
+A message of the owner's can carry up to 5 attachments, each up to 10 MB. The page
+uploads a file to `POST attachments` as the raw request body, with its name in the
+`X-Attachment-Name` header. The file waits in a staging folder until a message
+names its ID; staged files older than a day are removed on the next upload, and at
+most 40 wait at once. Sending the message moves the file into the item's folder.
+
+```text
+${XDG_STATE_HOME:-~/.local/state}/quarterdeck/attachments/staged/<id>.<ext>, <id>.json
+${XDG_STATE_HOME:-~/.local/state}/quarterdeck/attachments/<item id>/<id>.<ext>
+```
+
+Folders have mode 0700 and files 0600. `<id>` is 32 random hex digits and
+`<ext>` comes from the file's content: `png`, `jpg`, `webp`, `pdf`, `txt`, `md`, `csv`, `json`,
+`log`, `zip`, `docx`, `xlsx` or `pptx`. The client's file name never reaches the disk.
+`remove` deletes the files a removed item names.
+
+The message record gains an optional `attachments` array (owner messages only), each
+entry exactly `id`, `file`, `name` (the original name, last path part, up to 120
+characters), `type` and `size`. The item page serves `attachments/<item>/<file>` only when a
+message of that item lists the file: images inline, everything else with
+`Content-Disposition: attachment` and a sandboxing `Content-Security-Policy`.
+
+The note sent to Firstmate lists each file after the message body; see
+[what Firstmate receives](../how-to/format-and-attach.md#what-firstmate-receives).
+Live pages only: `render` does not copy attachments.
 
 A failed `add`, `reply`, `post` or `converse`, or an interrupted `remove`, can leave files that no item names.
 Retrying does not clean them up. Where the destination does not support hard
@@ -289,7 +310,7 @@ text, up to 20,000 characters) and `at` (UTC).
 
 | `author` | Other fields |
 | --- | --- |
-| `you` | An ask or conversation message with a browser-generated ID. `delivery` (`pending` or `sent`), a stable `request_id` string for inbox retries, and `home`, a hexadecimal `sha256` digest of the resolved path of the configured Firstmate home. |
+| `you` | An ask or conversation message with a browser-generated ID. `delivery` (`pending` or `sent`), a stable `request_id` string for inbox retries, and `home`, a hexadecimal `sha256` digest of the resolved path of the configured Firstmate home. It may also have an `attachments` array; see [attachments](#attachments). |
 | `firstmate` | `read` (true once the page acknowledges the message) and optional `links` (the same `text` and `url` objects as question links) and `images` (`file` and `alt`). A reply also has `ask`, the ID of an earlier message from `you` in the same thread. Standalone conversation updates omit `ask`. An opening update may carry `home` in the same digest format as a message from `you`. A reply to a question item as a whole may include `clarify`, which maps question numbers to `text` and `option_changed` (true or false). |
 
 Clarification keys are one-based question numbers as strings. The clarification
