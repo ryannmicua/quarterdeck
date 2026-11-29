@@ -5091,7 +5091,7 @@ def question_form(item, served, *, ask_binding=None):
             pictured = any(isinstance(choice, dict) for choice in choices)
             controls = (links_html(question) + f'<div class="choices{" has-images" if pictured else ""}">' + ''.join(labels) + '</div>'
                         + f'<label for="answer-{part}">Your answer{" or question" if asking else ""}</label><textarea id="answer-{part}" '
-                        + f'maxlength="{TEXT_LIMIT}" rows="2" aria-describedby="error-{part}" data-rich>{esc(answer)}</textarea>'
+                        + f'maxlength="{TEXT_LIMIT}" rows="2" aria-describedby="error-{part}" data-rich{" data-attach" if asking else ""}>{esc(answer)}</textarea>'
                         + f'<p id="error-{part}" hidden></p>')
             if asking:
                 controls += (f'<div class="actions ask-row"><button type="button" class="ask-button" data-home="{esc(ask_binding)}" '
@@ -6759,7 +6759,7 @@ if (send) {
     for (const f of editors) {
       const section = f.closest('section');
       const ask = section.querySelector('.ask-button');
-      if (ask) ask.disabled = !askDraft(f);
+      if (ask) ask.disabled = !askDraft(f) || Boolean(f.richBusy?.());
       for (const retry of section.querySelectorAll('.pending-asks button')) {
         retry.disabled = Boolean(newDraft(f));
       }
@@ -6776,6 +6776,7 @@ if (send) {
       }
     }
   }
+  editors.forEach(field => field.addEventListener('rich-change', refresh));
   document.addEventListener('input', e => {
     const field = e.target;
     if (!field.matches('[data-conversation] textarea')) return;
@@ -6881,12 +6882,18 @@ if (send) {
       const field = section.querySelector('textarea');
       if (askDraft(field)) {
         const draft = field.value;
-        const body = {part: section.id, id: freshId(), text: answerText(draft), home: askButton.dataset.home};
+        const fieldFiles = field.richIds?.() ?? [];
+        const body = {part: section.id, id: freshId(), text: answerText(draft), home: askButton.dataset.home,
+          ...(fieldFiles.length ? {attachments: fieldFiles} : {})};
         field.value = field.defaultValue;
         if (rejectedAsk(draftOrigins.get(field))) rejections.delete(field);
         if (draftOrigins.has(field)) draftOrigins.set(field, 'filled');
         forget(field);
-        sendAsk(section, body, draft);
+        sendAsk(section, body, draft).then(result => {
+          const currentFiles = field.richIds?.() ?? [];
+          if ((result.delivery === 'sent' || result.delivery === 'pending')
+              && JSON.stringify(currentFiles) === JSON.stringify(fieldFiles)) field.richClear?.();
+        });
       }
     }
     const threadButton = e.target.closest('[data-retry-ask]');
@@ -6996,7 +7003,7 @@ if (send) {
         updateThread(section, result.thread);
         if (result.clarifications) updateClarifications(result.clarifications);
         output.textContent = result.message;
-        delivery = result.delivery;
+        delivery = result.delivery ?? (result.message.includes('saved') ? 'pending' : 'sent');
       }
     } catch (err) {
       delivery = 'unconfirmed';

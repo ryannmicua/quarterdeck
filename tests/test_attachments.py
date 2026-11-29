@@ -276,6 +276,43 @@ class StoreTests(AttachmentCase):
 
 
 class BrowserTests(AttachmentCase):
+    def test_a_card_ask_sends_its_attached_file(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("google-chrome is required for the attachment browser test")
+        self.add("questions", "Two decisions", "Both are open.", "--body-file", "-", stdin=json.dumps(base.QUESTIONS))
+        steps = r"""
+const until = async (test, message) => {
+  for (let i = 0; i < 200 && !test(); i++) await new Promise(resolve => setTimeout(resolve, 25));
+  check(test(), message);
+};
+const field = document.getElementById('answer-Q2.1');
+check(field && field.previousElementSibling.getAttribute('role') === 'toolbar', 'The question field has no formatting toolbar');
+const card = document.getElementById('Q2.1');
+const attach = field.previousElementSibling.querySelector('[aria-label="Attach files"]');
+check(attach, 'The question ask has no attachment control');
+const bytes = Uint8Array.from([97, 116, 116, 97, 99, 104, 101, 100]);
+const transfer = new DataTransfer();
+transfer.items.add(new File([bytes], 'decision.txt', {type: 'text/plain'}));
+const input = field.parentElement.querySelector('input[type=file]');
+Object.defineProperty(input, 'files', {value: transfer.files});
+input.dispatchEvent(new Event('change', {bubbles: true}));
+await until(() => field.richIds().length === 1, 'The attachment did not finish uploading');
+field.value = '**See this**';
+field.dispatchEvent(new Event('input', {bubbles: true}));
+card.querySelector('.ask-button').click();
+await until(() => card.querySelector('.thread-messages .attachments a'), 'The sent ask did not show its attachment');
+await until(() => field.richIds().length === 0, 'The sent attachment chip was not cleared');
+"""
+        page = base.WorkersTests.instrumented_page(quarterdeck.item_page, steps)
+        with patch.object(quarterdeck, "item_page", page):
+            outcome, stderr = base.WorkersTests.browser_page(self, self.port, "/qd/q2.html", budget=15000,
+                                                               window_size="390,844")
+        self.assertEqual(outcome, "PASS", stderr)
+        message = next(message for thread in self.store()["items"][1]["conversation"].values()
+                       for message in thread if message["text"] == "**See this**")
+        self.assertEqual(message["text"], "**See this**")
+        self.assertEqual(message["attachments"][0]["name"], "decision.txt")
+
     def test_a_pasted_image_is_uploaded_shown_and_sent_with_formatted_text(self) -> None:
         if not shutil.which("google-chrome"):
             self.skipTest("google-chrome is required for the attachment browser test")
