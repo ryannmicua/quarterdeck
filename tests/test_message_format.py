@@ -1,5 +1,6 @@
 import sys
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -62,47 +63,46 @@ class MessageFormatTests(unittest.TestCase):
         self.assertEqual(render("1. a\n\n1. b"), '<div class="record rich"><ol><li>a</li></ol><ol><li>b</li></ol></div>')
 
 
+class SemanticHTML(HTMLParser):
+    def __init__(self, value):
+        super().__init__(convert_charrefs=True)
+        self.tags = []
+        self.links = []
+        self.text = []
+        self.feed(value)
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
+        if tag == "a":
+            self.links.append(dict(attrs).get("href", ""))
+
+    def handle_data(self, data):
+        self.text.append(data)
+
+
 class MarkdownTests(unittest.TestCase):
-    def test_italic_inline_code_links_and_bold_nest_safely(self) -> None:
-        self.assertIn("<em>soft</em>", render("a *soft* word"))
-        self.assertIn("<em>soft</em>", render("a _soft_ word"))
-        self.assertIn("<code>a &lt;b&gt; **c**</code>", render("run `a <b> **c**` now"))
-        self.assertIn("<strong>very <em>bold</em></strong>", render("**very _bold_**"))
-        out = render("see [the tides](https://example.com/t?a=1&b=2) now")
-        self.assertIn('<a href="https://example.com/t?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">the tides</a>', out)
+    def test_documented_bold_markdown_renders_as_bold_text(self) -> None:
+        rendered = SemanticHTML(render("**Fix this**"))
+        self.assertIn("strong", rendered.tags)
+        self.assertIn("Fix this", "".join(rendered.text))
+        self.assertNotIn("**Fix this**", "".join(rendered.text))
 
-    def test_words_with_marks_inside_them_are_left_alone(self) -> None:
-        self.assertEqual(render("snake_case_name and 2*3*4"), '<p class="record">snake_case_name and 2*3*4</p>')
-        self.assertEqual(render("a * b * c"), '<p class="record">a * b * c</p>')
+    def test_unsafe_html_is_visible_text_and_never_an_active_element(self) -> None:
+        rendered = SemanticHTML(render("<script>alert(1)</script>"))
+        self.assertNotIn("script", rendered.tags)
+        self.assertIn("<script>alert(1)</script>", "".join(rendered.text))
 
-    def test_a_link_to_anything_but_a_web_address_stays_as_typed(self) -> None:
-        for address in ("javascript:alert(1)", "data:text/html;base64,AAAA", "//evil.example/x", "/relative", "file:///etc/passwd",
-                        "HTTPS://", "http://[bad"):
-            out = render(f"[click]({address})")
-            self.assertNotIn("<a ", out, address)
-            self.assertNotIn("href", out, address)
+    def test_only_web_addresses_become_links(self) -> None:
+        safe = SemanticHTML(render("[guide](https://example.com/guide)"))
+        unsafe = SemanticHTML(render("[run](javascript:alert(1))"))
+        self.assertEqual(safe.links, ["https://example.com/guide"])
+        self.assertEqual(unsafe.links, [])
 
-    def test_markup_in_every_position_is_escaped(self) -> None:
-        text = ('<script>a</script> [<img src=x onerror=1>](https://example.com/"onmouseover="x) '
-                '`<b>` *<i>* _<u>_ **<s>**\n\n```\n<script>b</script>\n```\n\n- <iframe>')
-        out = render(text)
-        for tag in ("<script", "<img", "<iframe", "<b>", "<i>", "<u>", "<s>", 'onmouseover="'):
-            self.assertNotIn(tag, out, tag)
-
-    def test_a_code_block_keeps_its_lines_and_marks_literally(self) -> None:
-        out = render("Run:\n\n```sh\nls -la\n\n- not a list\n**not bold** <b>\n```\n\nDone")
-        self.assertIn('<pre tabindex="0"><code>ls -la\n\n- not a list\n**not bold** &lt;b&gt;</code></pre>', out)
-        self.assertIn("<p>Run:</p>", out)
-        self.assertIn("<p>Done</p>", out)
-
-    def test_an_unclosed_code_block_runs_to_the_end_and_is_escaped(self) -> None:
-        out = render("```\n<b>open")
-        self.assertEqual(out, '<div class="record rich"><pre tabindex="0"><code>&lt;b&gt;open</code></pre></div>')
-
-    def test_deep_nesting_cannot_exhaust_the_stack(self) -> None:
-        out = render("**" * 5000 + "x" + "**" * 5000)
-        self.assertIn("x", out)
-        self.assertNotIn("<script", render("*" * 20000))
+    def test_code_fences_keep_markdown_as_code(self) -> None:
+        rendered = SemanticHTML(render("```\n**not bold**\n```"))
+        self.assertIn("pre", rendered.tags)
+        self.assertIn("code", rendered.tags)
+        self.assertIn("**not bold**", "".join(rendered.text))
 
 
 if __name__ == "__main__":

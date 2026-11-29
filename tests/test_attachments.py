@@ -57,6 +57,15 @@ class AttachmentCase(base.ImageCase):
         path = home / "notes"
         return path.read_text() if path.exists() else ""
 
+    def assert_firstmate_received_files(self, home, item_id, entries):
+        note = self.notes(home)
+        stored = self.attachments_dir().resolve() / item_id.lower()
+        for entry in entries:
+            path = stored / entry["file"]
+            self.assertTrue(path.is_file())
+            self.assertIn(str(path), note)
+            self.assertNotIn(str(self.attachments_dir() / "staged" / entry["file"]), note)
+
     def setUp(self) -> None:
         super().setUp()
         self.home = self.inbox()
@@ -182,17 +191,17 @@ class SendTests(AttachmentCase):
                          sorted(entry["file"] for entry in message["attachments"]))
         self.assertEqual(list((self.attachments_dir() / "staged").iterdir()), [])
         note = self.notes(self.home)
-        self.assertIn("See the **attached** file.\n\nAttachments (2):\n", note)
-        for entry in message["attachments"]:
-            self.assertIn(f'- {folder / entry["file"]} (name: "{entry["name"]}", type: {entry["type"]}, {entry["size"]} bytes)', note)
+        self.assertIn("See the **attached** file.", note)
+        self.assert_firstmate_received_files(self.home, "Q1", message["attachments"])
         shown = self.run_cli("show", "Q1")[1]
         self.assertIn(f'  Attachment: {folder / message["attachments"][0]["file"]} (name: "shot.png", type: image/png', shown)
         quarterdeck.check_store(self.store())
 
     def test_a_message_without_files_sends_the_same_note_as_before(self) -> None:
         self.post(self.port, "/qd/asks", {"part": "Q1", "id": uuid.uuid4().hex, "text": "Plain.", "home": self.first["home"]})
-        self.assertNotIn("Attachments", self.notes(self.home))
-        self.assertNotIn("Attachment:", self.run_cli("show", "Q1")[1])
+        message = self.store()["items"][0]["conversation"]["item"][-1]
+        self.assertNotIn("attachments", message)
+        self.assertIn("Plain.", self.notes(self.home))
 
     def test_a_new_conversation_takes_files_and_a_retry_does_not_claim_them_again(self) -> None:
         file = self.upload(self.port, "list.csv", b"a,b\n1,2\n")[1]
@@ -204,6 +213,7 @@ class SendTests(AttachmentCase):
         self.assertEqual((second["id"], len(self.store()["items"])), ("Q2", 2))
         self.assertEqual(second["conversation"]["item"][0]["attachments"][0]["name"], "list.csv")
         self.assertTrue((self.attachments_dir() / "q2" / second["conversation"]["item"][0]["attachments"][0]["file"]).is_file())
+        self.assert_firstmate_received_files(self.home, "Q2", second["conversation"]["item"][0]["attachments"])
         self.assertEqual(self.post(self.port, "/qd/conversations", {**body, "attachments": []})[0], 400)
 
     def test_files_that_were_never_uploaded_or_are_used_twice_are_refused(self) -> None:
@@ -235,7 +245,9 @@ class SendTests(AttachmentCase):
         status, _ = self.post(self.port, "/qd/asks", {"part": "Q2.1", "id": uuid.uuid4().hex, "text": "Like this?",
                                                        "home": home, "attachments": [file["id"]]})
         self.assertEqual(status, 200)
-        self.assertRegex(self.notes(self.home), r"ASK Q2\.1 \w+ Like this\?\n\nAttachments \(1\):\n- /.+/attachments/q2/[0-9a-f]{32}\.png \(name: \"mock\.png\"")
+        message = next(message for thread in self.store()["items"][1]["conversation"].values()
+                       for message in thread if message["text"] == "Like this?")
+        self.assert_firstmate_received_files(self.home, "Q2", message["attachments"])
 
 
 class ServeTests(AttachmentCase):
@@ -298,6 +310,91 @@ class StoreTests(AttachmentCase):
 
 
 class BrowserTests(AttachmentCase):
+    def test_task_start_sends_description_attachments_and_clears_the_chip(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("google-chrome is required for the attachment browser test")
+        steps = r"""
+const until = async (test, message) => {
+  for (let i = 0; i < 240 && !test(); i++) await new Promise(resolve => setTimeout(resolve, 25));
+  check(test(), message);
+};
+document.getElementById('task-open').click();
+const form = document.getElementById('task-form');
+const title = document.getElementById('task-title');
+const description = document.getElementById('task-description');
+title.value = 'Chart the inlet';
+title.dispatchEvent(new Event('input', {bubbles: true}));
+description.value = '**Sound the channel**';
+description.dispatchEvent(new Event('input', {bubbles: true}));
+const attach = description.previousElementSibling.querySelector('[aria-label="Attach files"]');
+check(attach, 'Task description has no attachment control');
+const transfer = new DataTransfer();
+transfer.items.add(new File(['depths'], 'depths.txt', {type: 'text/plain'}));
+const input = description.parentElement.querySelector('input[type=file]');
+Object.defineProperty(input, 'files', {value: transfer.files});
+input.dispatchEvent(new Event('change', {bubbles: true}));
+await until(() => description.richIds().length === 1, 'The task attachment did not upload');
+check(form.querySelector('[data-action="draft"]').disabled, 'A task with attachments could be saved as a draft');
+form.querySelector('[data-action="start"]').click();
+await until(() => document.querySelector('[data-id="Q2"][data-task]'), 'The started task was not listed');
+await until(() => description.richIds().length === 0, 'The sent task attachment chip was not cleared');
+""";
+        page = base.WorkersTests.instrumented_page(quarterdeck.list_page, steps)
+        with patch.object(quarterdeck, "list_page", page):
+            outcome, stderr = base.WorkersTests.browser_page(self, self.port, "/qd/", budget=15000,
+                                                               window_size="390,844")
+        self.assertEqual(outcome, "PASS", stderr)
+        task = self.store()["items"][1]
+        first = task["conversation"]["item"][0]
+        self.assertEqual(first["text"], quarterdeck.TASK_STARTED)
+        self.assertEqual(first["attachments"][0]["name"], "depths.txt")
+        self.assert_firstmate_received_files(self.home, "Q2", first["attachments"])
+
+    def test_queue_failure_keeps_text_and_attachment_for_retry(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("google-chrome is required for the attachment browser test")
+        self.add("questions", "Two decisions", "Both are open.", "--body-file", "-", stdin=json.dumps(base.QUESTIONS))
+        steps = r"""
+const until = async (test, message) => {
+  for (let i = 0; i < 240 && !test(); i++) await new Promise(resolve => setTimeout(resolve, 25));
+  check(test(), message);
+};
+document.getElementById('open-item-ask').click();
+const field = document.getElementById('ask-Q2');
+field.value = 'Review these soundings';
+field.dispatchEvent(new Event('input', {bubbles: true}));
+const transfer = new DataTransfer();
+transfer.items.add(new File(['depths'], 'soundings.txt', {type: 'text/plain'}));
+const input = field.parentElement.querySelector('input[type=file]');
+Object.defineProperty(input, 'files', {value: transfer.files});
+input.dispatchEvent(new Event('change', {bubbles: true}));
+await until(() => field.richIds().length === 1, 'The queued attachment did not upload');
+document.getElementById('queue-add').click();
+const originalFetch = window.fetch.bind(window);
+let reject = true;
+window.fetch = (path, init) => {
+  if (path === 'asks' && reject) {
+    reject = false;
+    return Promise.resolve({status: 409, json: async () => ({message: 'Try again', saved: false})});
+  }
+  return originalFetch(path, init);
+};
+document.getElementById('send-queue').click();
+await until(() => document.querySelector('.sendbar output')?.textContent.includes('Try again'), 'The failed queue send was not reported');
+check(field.value === 'Review these soundings' && field.richIds().length === 1,
+      'A failed queue send discarded its text or attachment');
+document.getElementById('send-queue').click();
+await until(() => field.value === '' && field.richIds().length === 0, 'The successful retry did not clear the queue draft');
+""";
+        page = base.WorkersTests.instrumented_page(quarterdeck.item_page, steps)
+        with patch.object(quarterdeck, "item_page", page):
+            outcome, stderr = base.WorkersTests.browser_page(self, self.port, "/qd/q2.html", budget=15000,
+                                                               window_size="390,844")
+        self.assertEqual(outcome, "PASS", stderr)
+        message = next(message for thread in self.store()["items"][1]["conversation"].values()
+                       for message in thread if message["text"] == "Review these soundings")
+        self.assert_firstmate_received_files(self.home, "Q2", message["attachments"])
+
     def test_a_card_ask_sends_its_attached_file(self) -> None:
         if not shutil.which("google-chrome"):
             self.skipTest("google-chrome is required for the attachment browser test")
@@ -402,4 +499,4 @@ check(field.value === '' && !document.querySelector('.chips .chip'), 'The box an
         self.assertEqual([entry["name"] for entry in message["attachments"]], ["pasted.png"])
         folder = self.attachments_dir().resolve() / "q1"
         self.assertEqual((folder / message["attachments"][0]["file"]).read_bytes(), base.tiny_png((10, 120, 200)))
-        self.assertIn(f'- {folder / message["attachments"][0]["file"]} (name: "pasted.png", type: image/png', self.notes(self.home))
+        self.assert_firstmate_received_files(self.home, "Q1", message["attachments"])

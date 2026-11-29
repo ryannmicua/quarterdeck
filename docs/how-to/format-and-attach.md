@@ -7,7 +7,8 @@ type is what Quarterdeck stores and sends, so plain text still works.
 The boxes are **New conversation**, a conversation's **Your message**, **Message
 about this set** on a question set, each question's **Your answer or question**
 field when asking Firstmate, the task **Description** and the review note. The
-first four take files.
+first five take files; task files are sent when you start a task, not when you
+save a draft.
 
 ## Format text
 

@@ -1733,12 +1733,15 @@ def create_task(store, home, binding, payload):
     """Save a new task, as a draft or started at once. A started task is a conversation whose first message is
     "Task started."; the note to Firstmate carries the Description. A task created from a conversation is related to it."""
     required = {"id", "title", "description", "action", "home"}
-    if not isinstance(payload, dict) or not required <= set(payload) <= required | {"source", "project", "topic"}:
+    if not isinstance(payload, dict) or not required <= set(payload) <= required | {"source", "project", "topic", "attachments"}:
         raise ValueError("Invalid task fields.")
     message_id = read_message_id(payload["id"])
     if payload["action"] not in ("start", "draft"):
         raise ValueError("Invalid task action.")
     start = payload["action"] == "start"
+    if "attachments" in payload and not start:
+        raise ValueError("Save a task draft without attachments; files are sent when the task starts.")
+    wanted = attachment_ids(payload["attachments"]) if "attachments" in payload else []
     title = clean_text(payload["title"], "Title", TITLE_LIMIT)
     description = clean_text(payload["description"], "Description", TEXT_LIMIT, multiline=True)
     source = payload.get("source")
@@ -1752,6 +1755,8 @@ def create_task(store, home, binding, payload):
             if (start and first and first["author"] == "you" and first["id"] == message_id
                     or not start and is_task(item) and item["task"].get("draft_id") == message_id):
                 if not is_task(item) or (item["title"], item["task"]["description"]) != (title, description):
+                    raise AnswerConflict("Message ID already in use. Reload the Desk.")
+                if start and [entry["id"] for entry in first.get("attachments", [])] != wanted:
                     raise AnswerConflict("Message ID already in use. Reload the Desk.")
                 if start and (payload["home"] != binding or first["home"] != binding):
                     raise SavedAskConflict("Firstmate home changed. This message belongs to the original home.")
@@ -1771,9 +1776,20 @@ def create_task(store, home, binding, payload):
                 placement = parent.get("placement")
             task = {"state": "started" if start else "draft", "description": description,
                     **({"source": source} if source else {}), **({} if start else {"draft_id": message_id})}
-            item_id = append_conversation(data, title, new_ask(message_id, TASK_STARTED, binding) if start else None,
-                                          dict(placement) if placement else None, task)
-            write_store(store, data)
+            next_id = f"Q{data['next_id']}"
+            try:
+                entries = claim_attachments(store, next_id, wanted) if wanted else None
+            except ValueError as exc:
+                raise AnswerConflict(str(exc)) from exc
+            try:
+                item_id = append_conversation(data, title,
+                                              new_ask(message_id, TASK_STARTED, binding, entries) if start else None,
+                                              dict(placement) if placement else None, task)
+                write_store(store, data)
+            except Exception:
+                restore_claimed_attachments(store, next_id, entries or [])
+                raise
+            finish_attachment_claim(store, entries or [])
     if not start:
         with locked_store(store, read_only=True):
             data = read_store(store)
@@ -6454,7 +6470,9 @@ TASK_SCRIPT = r"""
     };
     const refresh = () => {
       const ready = Boolean(normalizeTopic(title.value) && trimmed(description.value));
-      buttons.forEach(button => { button.disabled = !ready; });
+      const files = description.richIds?.() ?? [];
+      const busy = Boolean(description.richBusy?.());
+      buttons.forEach(button => { button.disabled = !ready || busy || (button.dataset.action === 'draft' && files.length > 0); });
     };
     const setOpen = open => {
       form.hidden = !open;
@@ -6466,6 +6484,7 @@ TASK_SCRIPT = r"""
       if (open) title.focus();
     });
     form.addEventListener('input', () => { say(''); refresh(); });
+    description.addEventListener('rich-change', refresh);
     form.addEventListener('submit', event => event.preventDefault());
     form.addEventListener('keydown', event => {
       if (event.key !== 'Escape') return;
@@ -6475,7 +6494,8 @@ TASK_SCRIPT = r"""
     const save = async action => {
       const name = normalizeTopic(title.value), text = trimmed(description.value);
       if (!name || !text) return;
-      const key = JSON.stringify([action, name, text]);
+      const files = description.richIds?.() ?? [];
+      const key = JSON.stringify([action, name, text, files]);
       const id = ids.get(key) ?? messageId();
       ids.set(key, id);
       const controls = form.querySelectorAll('button,input,textarea');
@@ -6485,13 +6505,15 @@ TASK_SCRIPT = r"""
       let done = false;
       try {
         const body = {id, title: name, description: text, action, home: form.dataset.home, ...place,
-          ...(form.dataset.source ? {source: form.dataset.source} : {})};
+          ...(form.dataset.source ? {source: form.dataset.source} : {}),
+          ...(action === 'start' && files.length ? {attachments: files} : {})};
         const outcome = await postJson('tasks', body);
         if (outcome.ok || outcome.saved === false) ids.delete(key);
         if (outcome.ok) {
           done = true;
           title.value = '';
           description.value = '';
+          description.richClear?.();
           say('');
           setOpen(false);
           if (!saved(outcome.result, {created: true})) location.assign(outcome.result.href);
@@ -6675,6 +6697,7 @@ if (send) {
   let messageQueued = false;
   const queueList = document.querySelector('#queue-list');
   const queueField = document.querySelector('.queue-form textarea');
+  const queuedAskIds = new Map();
   const queueAdd = document.querySelector('#queue-add');
   const sendQueue = document.querySelector('#send-queue');
   const freshId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -6843,14 +6866,21 @@ if (send) {
     const totals = answers.length ? await submitAnswers(answers) : {sent: 0, pending: 0, failed: 0, unconfirmed: 0, skipped: 0};
     const details = totals.failed || totals.unconfirmed ? [totals.message] : [];
     if (text) {
-      messageQueued = false;
-      queueField.value = '';
-      queueField.richClear?.();
-      rejections.delete(queueField);
-      const body = {part: whole.id, id: freshId(), text, home, ...(files.length ? {attachments: files} : {})};
-      const result = await sendAsk(whole, body);
+      const key = JSON.stringify([text, files]);
+      const body = {part: whole.id, id: queuedAskIds.get(key) ?? freshId(), text, home,
+        ...(files.length ? {attachments: files} : {})};
+      queuedAskIds.set(key, body.id);
+      const result = await sendAsk(whole, body, text, queueField);
       totals[result.delivery] += 1;
-      if (result.delivery !== 'sent') details.push(result.message);
+      if (result.delivery === 'sent' || result.delivery === 'pending') {
+        queuedAskIds.delete(key);
+        messageQueued = false;
+        queueField.value = '';
+        queueField.richClear?.();
+        rejections.delete(queueField);
+      } else {
+        details.push(result.message);
+      }
     }
     if (!totals.pending && !totals.failed && !totals.unconfirmed && !totals.skipped) {
       output.textContent = 'Queued items sent.';
@@ -6975,21 +7005,21 @@ if (send) {
     box.open = false;
     if (focusInSection) box.querySelector('summary').focus();
   }
-  function sendAsk(section, body, displayText = body.text) {
+  function sendAsk(section, body, displayText = body.text, draftField = section.querySelector('textarea')) {
     const pending = document.createElement('ol');
     pending.className = 'exchange';
     pending.dataset.localAsk = body.id;
     pending.innerHTML = '<li class="msg you"><p class="who"><strong>You</strong> <span class="delivery">Pending</span></p>'
       + '<p class="record"></p><div class="actions"><button type="button">Send ask again</button></div></li>';
     pending.querySelector('.record').textContent = displayText;
-    pending.querySelector('button').addEventListener('click', () => askRequest(section, {...body, action: 'retry'}, pending));
+    pending.querySelector('button').addEventListener('click', () => askRequest(section, {...body, action: 'retry'}, pending, draftField));
     const thread = section.querySelector('.thread');
     thread.querySelector('.pending-asks').append(pending);
     thread.hidden = false;
     thread.open = true;
-    return askRequest(section, body, pending);
+    return askRequest(section, body, pending, draftField);
   }
-  async function askRequest(section, body, pending) {
+  async function askRequest(section, body, pending, draftField = section.querySelector('textarea')) {
     let failedDraft;
     let delivery = 'failed';
     discussionRequest?.abort();
@@ -7008,7 +7038,7 @@ if (send) {
         if (saved === true) delivery = 'pending';
         const blockedRetry = [403, 405, 415].includes(response.status) && body.action === 'retry';
         if (pending && saved === false && !blockedRetry) {
-          failedDraft = section.querySelector('textarea');
+          failedDraft = draftField;
           failedDraft.value = pending.querySelector('.record').textContent;
           forget(failedDraft);
           if (draftOrigins.has(failedDraft)) draftOrigins.set(failedDraft, {rejected: body.text});
@@ -7268,7 +7298,7 @@ def task_form(binding, source=None):
             '<div class="talk-field"><label for="task-title">Title</label>'
             f'<input id="task-title" maxlength="{TITLE_LIMIT}" autocomplete="off"></div>'
             '<div class="talk-field"><label for="task-description">Description</label>'
-            f'<textarea id="task-description" maxlength="{TEXT_LIMIT}" rows="3" data-rich></textarea></div>'
+            f'<textarea id="task-description" maxlength="{TEXT_LIMIT}" rows="3" data-rich data-attach></textarea></div>'
             '<div class="actions"><button type="button" class="primary" data-action="start" disabled>Start</button>'
             '<button type="button" data-action="draft" disabled>Save draft</button></div>'
             '<p class="meta task-status" role="status"></p></form>')
