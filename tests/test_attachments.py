@@ -126,6 +126,28 @@ class UploadTests(AttachmentCase):
 
 
 class SendTests(AttachmentCase):
+    def assert_claim_restored_after_store_failure(self, entry, item_id):
+        staging = self.attachments_dir() / "staged"
+        claimed = self.attachments_dir() / item_id.lower() / f"{entry['id']}.txt"
+        self.assertFalse(claimed.exists())
+        self.assertTrue((staging / f"{entry['id']}.txt").is_file())
+        self.assertTrue((staging / f"{entry['id']}.json").is_file())
+
+    def test_a_store_failure_restores_files_for_an_ask_and_new_conversation(self) -> None:
+        ask_file = self.upload(self.port, "ask.txt", b"ask")[1]
+        with patch.object(quarterdeck, "write_store", side_effect=OSError("disk full")):
+            status, _ = self.send_with([ask_file["id"]])[1]
+        self.assertEqual(status, 500)
+        self.assert_claim_restored_after_store_failure(ask_file, "q1")
+
+        start_file = self.upload(self.port, "start.txt", b"start")[1]
+        body = {"id": uuid.uuid4().hex, "title": "New topic", "text": "Starting.", "home": self.first["home"],
+                "attachments": [start_file["id"]]}
+        with patch.object(quarterdeck, "write_store", side_effect=OSError("disk full")):
+            status, _ = self.post(self.port, "/qd/conversations", body)
+        self.assertEqual(status, 500)
+        self.assert_claim_restored_after_store_failure(start_file, "q2")
+
     def test_a_failed_multi_file_claim_leaves_every_file_staged(self) -> None:
         one = self.upload(self.port, "one.txt", b"one")[1]
         two = self.upload(self.port, "two.txt", b"two")[1]

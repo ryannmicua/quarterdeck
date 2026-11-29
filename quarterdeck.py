@@ -1610,7 +1610,12 @@ def ask_message(store, home, binding, payload, *, home_available=True, include_t
                 thread.append(new_ask(message_id, text, binding, entries))
                 if item["kind"] == "conversation":
                     item.pop("later", None)
-                write_store(store, data)
+                try:
+                    write_store(store, data)
+                except Exception:
+                    restore_claimed_attachments(store, item_id, entries or [])
+                    raise
+                finish_attachment_claim(store, entries or [])
     elif not retry or fields != {"part", "id", "action"}:
         raise ValueError("Invalid ask fields.")
     # The ask is saved before the external call, and delivery runs under the lock so a retry reuses the same note ID.
@@ -1677,8 +1682,13 @@ def start_conversation(store, home, binding, payload):
                 entries = claim_attachments(store, next_id, wanted) if wanted else None
             except ValueError as exc:
                 raise AnswerConflict(str(exc)) from exc
-            item_id = append_conversation(data, title, new_ask(message_id, text, binding, entries), placement)
-            write_store(store, data)
+            try:
+                item_id = append_conversation(data, title, new_ask(message_id, text, binding, entries), placement)
+                write_store(store, data)
+            except Exception:
+                restore_claimed_attachments(store, next_id, entries or [])
+                raise
+            finish_attachment_claim(store, entries or [])
     result = ask_message(store, home, binding, {"part": item_id, "id": message_id, "action": "retry"},
                          include_thread=False)
     with locked_store(store, read_only=True):
@@ -2242,9 +2252,20 @@ def claim_attachments(store: Path, item_id: str, identifiers: list[str]) -> list
         for entry in reversed(moved):
             os.replace(directory / entry["file"], staging / entry["file"])
         raise ValueError("An attached file is no longer available. Attach it again.")
+    return entries
+
+
+def restore_claimed_attachments(store: Path, item_id: str, entries: list[dict[str, object]]) -> None:
+    staging = staged_directory(store)
+    directory = image_directory(attachments_root(store), item_id)
+    for entry in entries:
+        os.replace(directory / entry["file"], staging / entry["file"])
+
+
+def finish_attachment_claim(store: Path, entries: list[dict[str, object]]) -> None:
+    staging = staged_directory(store)
     for entry in entries:
         (staging / f"{entry['id']}.json").unlink(missing_ok=True)
-    return entries
 
 
 def stored_attachment(store: Path, item_id: str, file: str) -> Path:

@@ -5,8 +5,9 @@ Firstmate also take files. The box stays a plain text area: the Markdown you
 type is what Quarterdeck stores and sends, so plain text still works.
 
 The boxes are **New conversation**, a conversation's **Your message**, **Message
-about this set** on a question set, each question's answer, the task
-**Description** and the review note. Only the first three take files.
+about this set** on a question set, each question's **Your answer or question**
+field when asking Firstmate, the task **Description** and the review note. The
+first four take files.
 
 ## Format text
 
