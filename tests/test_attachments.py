@@ -126,6 +126,28 @@ class UploadTests(AttachmentCase):
 
 
 class SendTests(AttachmentCase):
+    def test_a_failed_multi_file_claim_leaves_every_file_staged(self) -> None:
+        one = self.upload(self.port, "one.txt", b"one")[1]
+        two = self.upload(self.port, "two.txt", b"two")[1]
+        replace = quarterdeck.os.replace
+        calls = 0
+
+        def fail_second(source, target):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated move failure")
+            return replace(source, target)
+
+        with patch.object(quarterdeck.os, "replace", side_effect=fail_second):
+            status, result = self.send_with([one["id"], two["id"]])[1]
+        self.assertEqual((status, result["saved"]), (409, False))
+        staged = self.attachments_dir() / "staged"
+        for entry in (one, two):
+            self.assertTrue((staged / f"{entry['id']}.txt").is_file())
+            self.assertTrue((staged / f"{entry['id']}.json").is_file())
+        self.assertEqual(list((self.attachments_dir() / "q1").iterdir()), [])
+
     def test_a_sent_message_keeps_its_files_and_tells_firstmate_where_they_are(self) -> None:
         image = self.upload(self.port, "shot.png")[1]
         paper = self.upload(self.port, "plan.pdf", PDF)[1]
@@ -296,6 +318,15 @@ await until(() => field.richIds().length === 1, 'The pasted image was not upload
 const chip = document.querySelector('.chips .chip');
 check(chip && chip.querySelector('img') && chip.textContent.includes('pasted.png') && chip.querySelector('.chip-status').textContent === 'Ready'
       && chip.querySelector('button').getAttribute('aria-label') === 'Remove pasted.png', 'The chip did not show the file ready: ' + (chip && chip.textContent));
+const mixed = new DataTransfer();
+mixed.items.add(new File([bytes], 'mixed.png', {type: 'image/png'}));
+mixed.items.add('keep this text', 'text/plain');
+const drag = new DragEvent('dragover', {dataTransfer: mixed, bubbles: true, cancelable: true});
+field.dispatchEvent(drag);
+const drop = new DragEvent('drop', {dataTransfer: mixed, bubbles: true, cancelable: true});
+field.dispatchEvent(drop);
+check(!drag.defaultPrevented && !drop.defaultPrevented && field.richIds().length === 1,
+      'A mixed file and text drop was consumed instead of left to textarea text insertion');
 send.click();
 await until(() => document.querySelector('.thread-messages img[src^="attachments/q1/"]'), 'The sent message did not show the image');
 const shown = document.querySelector('.msg.you:last-child');

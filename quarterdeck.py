@@ -2233,8 +2233,16 @@ def claim_attachments(store: Path, item_id: str, identifiers: list[str]) -> list
         entries.append(entry)
     directory = image_directory(attachments_root(store), item_id)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    moved = []
+    try:
+        for entry in entries:
+            os.replace(staging / entry["file"], directory / entry["file"])
+            moved.append(entry)
+    except OSError:
+        for entry in reversed(moved):
+            os.replace(directory / entry["file"], staging / entry["file"])
+        raise ValueError("An attached file is no longer available. Attach it again.")
     for entry in entries:
-        os.replace(staging / entry["file"], directory / entry["file"])
         (staging / f"{entry['id']}.json").unlink(missing_ok=True)
     return entries
 
@@ -5509,6 +5517,7 @@ RICH_SCRIPT = r"""
     });
     const over = event => {
       if (![...(event.dataTransfer?.types ?? [])].includes('Files')) return;
+      if ([...(event.dataTransfer?.types ?? [])].includes('text/plain')) return;
       event.preventDefault();
       field.classList.add('dragging');
     };
@@ -5518,6 +5527,7 @@ RICH_SCRIPT = r"""
     field.addEventListener('drop', event => {
       field.classList.remove('dragging');
       if (!event.dataTransfer?.files.length) return;
+      if ([...(event.dataTransfer.types ?? [])].includes('text/plain')) return;
       event.preventDefault();
       add([...event.dataTransfer.files]);
     });
