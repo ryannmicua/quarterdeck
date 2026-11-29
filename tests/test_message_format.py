@@ -62,5 +62,48 @@ class MessageFormatTests(unittest.TestCase):
         self.assertEqual(render("1. a\n\n1. b"), '<div class="record rich"><ol><li>a</li></ol><ol><li>b</li></ol></div>')
 
 
+class MarkdownTests(unittest.TestCase):
+    def test_italic_inline_code_links_and_bold_nest_safely(self) -> None:
+        self.assertIn("<em>soft</em>", render("a *soft* word"))
+        self.assertIn("<em>soft</em>", render("a _soft_ word"))
+        self.assertIn("<code>a &lt;b&gt; **c**</code>", render("run `a <b> **c**` now"))
+        self.assertIn("<strong>very <em>bold</em></strong>", render("**very _bold_**"))
+        out = render("see [the tides](https://example.com/t?a=1&b=2) now")
+        self.assertIn('<a href="https://example.com/t?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">the tides</a>', out)
+
+    def test_words_with_marks_inside_them_are_left_alone(self) -> None:
+        self.assertEqual(render("snake_case_name and 2*3*4"), '<p class="record">snake_case_name and 2*3*4</p>')
+        self.assertEqual(render("a * b * c"), '<p class="record">a * b * c</p>')
+
+    def test_a_link_to_anything_but_a_web_address_stays_as_typed(self) -> None:
+        for address in ("javascript:alert(1)", "data:text/html;base64,AAAA", "//evil.example/x", "/relative", "file:///etc/passwd",
+                        "HTTPS://", "http://[bad"):
+            out = render(f"[click]({address})")
+            self.assertNotIn("<a ", out, address)
+            self.assertNotIn("href", out, address)
+
+    def test_markup_in_every_position_is_escaped(self) -> None:
+        text = ('<script>a</script> [<img src=x onerror=1>](https://example.com/"onmouseover="x) '
+                '`<b>` *<i>* _<u>_ **<s>**\n\n```\n<script>b</script>\n```\n\n- <iframe>')
+        out = render(text)
+        for tag in ("<script", "<img", "<iframe", "<b>", "<i>", "<u>", "<s>", 'onmouseover="'):
+            self.assertNotIn(tag, out, tag)
+
+    def test_a_code_block_keeps_its_lines_and_marks_literally(self) -> None:
+        out = render("Run:\n\n```sh\nls -la\n\n- not a list\n**not bold** <b>\n```\n\nDone")
+        self.assertIn('<pre tabindex="0"><code>ls -la\n\n- not a list\n**not bold** &lt;b&gt;</code></pre>', out)
+        self.assertIn("<p>Run:</p>", out)
+        self.assertIn("<p>Done</p>", out)
+
+    def test_an_unclosed_code_block_runs_to_the_end_and_is_escaped(self) -> None:
+        out = render("```\n<b>open")
+        self.assertEqual(out, '<div class="record rich"><pre tabindex="0"><code>&lt;b&gt;open</code></pre></div>')
+
+    def test_deep_nesting_cannot_exhaust_the_stack(self) -> None:
+        out = render("**" * 5000 + "x" + "**" * 5000)
+        self.assertIn("x", out)
+        self.assertNotIn("<script", render("*" * 20000))
+
+
 if __name__ == "__main__":
     unittest.main()

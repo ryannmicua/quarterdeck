@@ -210,6 +210,34 @@ item folders in place. `add` and `render` preserve saved image files.
 
 See the [supported umask](../how-to/save-items.md#known-limits).
 
+## Attachments
+
+A message of the owner's can carry up to 5 attachments, each up to 10 MB. The page
+uploads a file to `POST attachments` as the raw request body, with its name in the
+`X-Attachment-Name` header. The file waits in a staging folder until a message
+names its ID; staged files older than a day are removed on the next upload, and at
+most 40 wait at once. Sending the message moves the file into the item's folder.
+
+```text
+${XDG_STATE_HOME:-~/.local/state}/quarterdeck/attachments/staged/<id>.<ext>, <id>.json
+${XDG_STATE_HOME:-~/.local/state}/quarterdeck/attachments/<item id>/<id>.<ext>
+```
+
+Folders have mode 0700 and files 0600. `<id>` is 32 random hex digits and
+`<ext>` comes from the file's content: `png`, `jpg`, `webp`, `pdf`, `txt`, `md`, `csv`, `json`,
+`log`, `zip`, `docx`, `xlsx` or `pptx`. The client's file name never reaches the disk.
+`remove` deletes the files a removed item names.
+
+The message record gains an optional `attachments` array (owner messages only), each
+entry exactly `id`, `file`, `name` (the original name, last path part, up to 120
+characters), `type` and `size`. The item page serves `attachments/<item>/<file>` only when a
+message of that item lists the file: images inline, everything else with
+`Content-Disposition: attachment` and a sandboxing `Content-Security-Policy`.
+
+The note sent to Firstmate lists each file after the message body; see
+[what Firstmate receives](../how-to/format-and-attach.md#what-firstmate-receives).
+Live pages only: `render` does not copy attachments.
+
 A failed `add`, `reply`, `post` or `converse`, or an interrupted `remove`, can leave files that no item names.
 Retrying does not clean them up. Where the destination does not support hard
 links, an interrupted image write during `add`, `reply`, `post`, `converse` or `render` can leave a partial

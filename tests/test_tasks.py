@@ -445,7 +445,7 @@ button('scope-tasks').click();
 check(shown() === 'Q1,Q2', 'Clearing Tasks only did not show every conversation');
 button('task-open').click();
 check(!button('task-form').hidden && document.activeElement === button('task-title'), 'Create a task did not open the form at its title');
-const [start, draft] = button('task-form').querySelectorAll('button');
+const [start, draft] = button('task-form').querySelectorAll('button[data-action]');
 check(start.disabled && draft.disabled, 'The buttons were enabled before the fields were filled');
 fill('task-title', '  Write   the guide ');
 check(start.disabled, 'The buttons were enabled with no Description');
