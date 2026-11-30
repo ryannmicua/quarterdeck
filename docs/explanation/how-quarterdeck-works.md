@@ -16,15 +16,28 @@ edits better than line numbers. Search for them.
 ## The model
 
 ```mermaid
-flowchart LR
-    B["Browser: the Desk and item pages"] -- "POST JSON" --> S["Server: quarterdeck serve"]
-    S -- "read, write under lock" --> D[("Item store: items.json")]
-    S -- "run bin/fm-inbox.sh note" --> I["Firstmate inbox (in the Firstmate home)"]
-    I --> F["Firstmate"]
-    F -- "run quarterdeck reply" --> C["Command line: same quarterdeck.py"]
-    C -- "append under lock" --> D
-    B -- "GET, about every 10 s while visible" --> S
-    U["systemd user service"] -- "starts and restarts" --> S
+sequenceDiagram
+    participant Browser as Browser: the Desk and item pages
+    participant Server as Server: quarterdeck serve
+    participant Store as Item store: items.json
+    participant Inbox as Firstmate inbox
+    participant Firstmate
+    participant CLI as Command line: same quarterdeck.py
+    participant systemd as systemd user service
+
+    systemd->>Server: Start and restart on failure
+    Browser->>Server: POST JSON
+    Server->>Store: Save pending message under lock
+    Server->>Inbox: Run bin/fm-inbox.sh note
+    Inbox->>Firstmate: Publish note and wake Firstmate
+    Firstmate->>CLI: Run quarterdeck reply
+    CLI->>Store: Append reply under lock
+    loop About every 10 s while visible
+        Browser->>Server: GET updated lists
+        Server->>Store: Read under lock
+        Store-->>Server: Current items
+        Server-->>Browser: Lists and version marker
+    end
 ```
 
 Two rules hold the design together:
