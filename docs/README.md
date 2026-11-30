@@ -17,5 +17,8 @@ Guides are grouped by purpose, following Diataxis:
   command and config key; the [item store](reference/item-store.md) documents the
   file that holds the items; the [glossary](reference/glossary.md) lists the
   words the pages use.
+- [How Quarterdeck works](explanation/how-quarterdeck-works.md) explains the
+  parts and follows one message from the Desk to Firstmate and back; the
+  [tech stack](reference/tech-stack.md) lists what it is built with.
 - [Privacy and architecture](explanation/privacy-and-architecture.md) explains
   what Quarterdeck reads and writes and why items are stored by value.
