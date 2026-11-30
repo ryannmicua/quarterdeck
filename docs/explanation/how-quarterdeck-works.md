@@ -170,8 +170,8 @@ Nothing is pushed. The browser asks.
 
 ## Work record
 
-Written from `quarterdeck.py` and `install.sh` as they stand at the commit that
-adds this page. The Firstmate side (steps 5 and 7) is outside this repository
-and was not read. Earlier drafts of this material predate formatting and
-attachments in the note text, the Desk's version marker, and projects; the
-text above reflects the current code.
+Written from `quarterdeck.py` as it stands at the commit that adds this page.
+The Firstmate side (steps 5 and 7) is outside this repository and was not
+read. Earlier drafts of this material predate formatting and attachments in
+the note text, the Desk's version marker, and projects; the text above reflects
+the current code.
