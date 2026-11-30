@@ -96,6 +96,11 @@ Firstmate can reply to a card ask or a conversation message, post a standalone
 update, or open a conversation. See
 [Reply from the command line](docs/how-to/reply-from-the-command-line.md).
 
+## How it works
+
+See [how Quarterdeck works](docs/explanation/how-quarterdeck-works.md) for the parts and
+one message's path, and the [tech stack](docs/reference/tech-stack.md).
+
 ## Privacy model
 
 See [privacy and architecture](docs/explanation/privacy-and-architecture.md)
