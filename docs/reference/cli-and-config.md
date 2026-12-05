@@ -22,6 +22,7 @@ quarterdeck unarchive ID
 quarterdeck projects
 quarterdeck move ID (--project ID [--topic ID] | --ungrouped)
 quarterdeck mark ID[.PART] answered --via WHERE
+quarterdeck mark ID.PART answered --via WHERE --answer TEXT
 quarterdeck mark ID[.PART] closed|open
 quarterdeck classify ID[.PART] [--project NAME] [--tag TAG ...] [--kind KIND]
 quarterdeck stats [--since DATE] [--json]
@@ -65,7 +66,7 @@ as `reply`.
 | `task review` | Puts a task in review and prints `Q12 In review`. It posts `--text` as a Firstmate update, so the task shows **Unread reply**, and with `--url` it keeps that address as the task's result. `--link-text` names the link and reads Result when left out. The task then shows in **For review**, and its page has **Approve** and **Changes needed**. A conversation that is not a task, a draft and a resolved task are refused. Resolve a finished task with `resolve`. See [create a task](../how-to/create-a-task.md#review-a-task). |
 | `resolve`, `reopen` | Marks a conversation resolved or not resolved and prints `Q12 Resolved` or `Q12 Reopened`. Only a conversation item is accepted. Messages and updates leave the mark as it is. See [resolve a conversation](../how-to/talk-to-firstmate.md#resolve-a-conversation). |
 | `archive`, `unarchive` | Moves a conversation to the Archived tab or back to the Desk and prints `Q12 Archived` or `Q12 Unarchived`. Only a conversation item is accepted. The resolved and pinned marks stay, and replies still work. See [archive a conversation](../how-to/talk-to-firstmate.md#archive-a-conversation). |
-| `mark` | Sets question state, optionally for a whole questions item. `--via` is required with `answered` and accepted only with that state. Skips exit with status 0. See [Read answers](../how-to/read-answers.md) for which questions are marked. |
+| `mark` | Sets question state, optionally for a whole questions item. `--via` is required with `answered` and accepted only with that state. `--answer` records what was decided; it needs `answered` and one question ID. Skips exit with status 0. See [Read answers](../how-to/read-answers.md) for which questions are marked. |
 | `classify` | Requires at least one classification option. Use `--project` for an item ID, `--kind` for a question ID, and `--tag` for either. See [how to change classification](../how-to/classify-items.md#change-it-later). |
 | `stats` | Prints a question activity table by default or JSON with `--json`. See [Read the report](../how-to/read-the-report.md) for date filtering and field definitions. |
 | `catch-up` | `catch-up add` prints the new notice ID, such as `C4`. `catch-up list` prints the ID, UTC saved date and title of each unread notice, newest first. `catch-up read` accepts notice IDs in either case or `--all` for every unread notice in the initial snapshot. It prints and flushes the notice details before taking the store's write lock, then acknowledges the printed IDs and prints a line such as `C4 Read` once per notice. If any requested ID is missing when the command reads or acknowledges the batch, the command leaves the notices unchanged. `--all` skips the store write when no notices are unread. See [Catch up on finished work](../how-to/catch-up.md). |

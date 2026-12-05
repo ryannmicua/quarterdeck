@@ -262,6 +262,21 @@ class AnsweredViaTests(ClassificationCase):
         self.assertEqual(record["answer_marks"], [{"via": "review-page", "answered_at": at}])
         self.assertIn(f"Answered elsewhere: review-page ({at})", self.run_cli("show", "Q1")[1])
 
+    def test_mark_answered_can_keep_what_was_decided(self) -> None:
+        self.questions()
+        for bad in (("Q1", "answered", "--via", "chat"), ("Q1.1", "closed")):
+            self.assertEqual(self.run_cli("mark", *bad, "--answer", "Keep it")[0], 2)
+        self.assertNotIn("answers", self.store()["items"][0])
+        code, _, err = self.run_cli("mark", "Q1.1", "answered", "--via", "chat", "--answer", "Keep <it>")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Answer given there: Keep <it>", self.run_cli("show", "Q1")[1])
+        item = quarterdeck.read_store(quarterdeck.store_path())["items"][0]
+        for served in (True, False):
+            self.assertIn('<p class="record source-answer">Keep &lt;it&gt;</p>',
+                          quarterdeck.item_page(item, "Quarterdeck", served=served))
+        self.edit_store(lambda d: d["items"][0]["answers"]["1"]["answer_marks"][0].update(answer=""))
+        self.assertNotEqual(self.run_cli("show", "Q1")[0], 0)
+
     def test_whole_item_mark_changes_only_open_questions(self) -> None:
         self.questions()
         self.answer("Q1.2", "Red")

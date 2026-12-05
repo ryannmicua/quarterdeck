@@ -1057,7 +1057,10 @@ def validate_records(item):
             if not isinstance(marks, list) or not marks:
                 raise ValueError("invalid answer marks")
             for mark in marks:
-                if not isinstance(mark, dict) or mark.keys() != {"via", "answered_at"}:
+                if not isinstance(mark, dict) or mark.keys() - {"answer"} != {"via", "answered_at"}:
+                    raise ValueError("invalid answer mark")
+                if "answer" in mark and (mark["via"] == DESK or clean_text(
+                        mark["answer"], "answer", TEXT_LIMIT, multiline=True) != mark["answer"]):
                     raise ValueError("invalid answer mark")
                 clean_word(mark["via"], "via", stored=True)
                 if mark["answered_at"] is not None or mark["via"] != "elsewhere":
@@ -1333,7 +1336,11 @@ def part_numbers(item, target):
 
 def mark_item(args):
     def action():
-        via = None
+        via = answer = None
+        if args.answer is not None:
+            if args.state != "answered" or "." not in args.id:
+                raise ValueError("--answer goes with answered on one question, such as Q7.3")
+            answer = clean_text(args.answer, "answer", TEXT_LIMIT, multiline=True)
         if args.state == "answered":
             allowed = CLASSIFICATION["via"]
             if args.via is None:
@@ -1357,7 +1364,10 @@ def mark_item(args):
                     if state != "open":
                         messages.append(f"{item['id']}.{number} skipped (already {state})")
                         continue
-                    record = put_record(item, number, "answered", mark={"via": via, "answered_at": now_text()})
+                    mark = {"via": via, "answered_at": now_text()}
+                    if answer:
+                        mark["answer"] = answer
+                    record = put_record(item, number, "answered", mark=mark)
                     if delivery_pending(record):
                         record["delivery"] = "cancelled"
                     messages.append(f"{item['id']}.{number} Answered via {via}")
@@ -2039,6 +2049,8 @@ def item_text(item: dict[str, object], data: dict[str, object]) -> str:
             if mark := latest_off_desk_mark(record):
                 at = f" ({mark['answered_at']})" if mark["answered_at"] else ""
                 lines.append(f"      Answered elsewhere: {mark['via']}{at}")
+                if "answer" in mark:
+                    lines.append(f"      Answer given there: {mark['answer']}")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -5112,8 +5124,12 @@ def question_form(item, served, *, ask_binding=None):
             at = esc(elsewhere["answered_at"]) if elsewhere["answered_at"] else ""
             time = f' <time datetime="{at}">{at}</time>' if at else ""
             saved += f'<p class="meta answer-source">Answered elsewhere · {esc(elsewhere["via"])}{time}</p>'
+            if served or "answer" in elsewhere:
+                given = elsewhere.get("answer", "")
+                saved += (f'<p class="record source-answer"{"" if given else " hidden"}>'
+                          f'{esc(given)}</p>')
         elif editable:
-            saved += '<p class="meta answer-source" hidden></p>'
+            saved += '<p class="meta answer-source" hidden></p><p class="record source-answer" hidden></p>'
         editor = f' data-state="{status}" data-conversation' if served else ""
         if editable:
             editor += (f' tabindex="-1" data-revision="{esc(record.get("revision", ""))}"'
@@ -7101,6 +7117,10 @@ if (send) {
       source.append(' ', markedAt);
     }
 
+    const given = section.querySelector('.source-answer');
+    given.textContent = elsewhere?.answer || '';
+    given.hidden = !elsewhere?.answer;
+
     reconcileReplies(section);
     updateFold(section, record);
   }
@@ -8899,6 +8919,9 @@ def make_parser() -> argparse.ArgumentParser:
     mark.add_argument("id", help="question or item ID")
     mark.add_argument("state", choices=("answered", "closed", "open"))
     mark.add_argument("--via", metavar="WHERE", help=f"with answered: lowercase answer source ({', '.join(CLASSIFICATION['via'])})")
+
+    mark.add_argument("--answer", metavar="TEXT",
+                      help="with answered on one question: what was decided, shown on the question's page")
 
     classify = command("classify", "set an item's or question's classification",
                        "Set or replace the project and tags of an item (Q7), or the kind and tags of one question (Q7.3), "
