@@ -330,9 +330,11 @@ Questions items may contain an `answers` object keyed by the one-based part numb
 
 Each answer adds an entry to `answer_marks`, in recording order. An entry
 contains `via` and `answered_at` (UTC). The list survives closing, reopening,
-and later answers. A reconciliation mark records only the source and the
-time it was made. It keeps any existing Desk answer and sets a pending
-delivery to `cancelled`.
+and later answers. A reconciliation mark records the source, the time it was
+made and, when `--answer` was given, an `answer` (plain text, up to 20,000
+characters) saying what was decided. A version of Quarterdeck from before
+`answer` cannot read a store that holds one. It keeps any existing Desk
+answer and sets a pending delivery to `cancelled`.
 Removing the item removes its answer records.
 
 A Desk answer also stores the current `answer` (plain text, up to 20,000
